@@ -479,7 +479,7 @@ def write_layer(
 ) -> None:
     """Writes one spatial GeoDataFrame to the output GeoPackage.
 
-    This uses the same Fiona/GPKG writer pattern as Routing.py. The only
+    This uses the same Fiona/GPKG writer pattern as Reroute.py. The only
     addition is that it can create a fresh output GeoPackage on the first write.
     """
     if gdf.empty:

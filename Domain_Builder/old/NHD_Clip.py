@@ -1,4 +1,6 @@
-r"""Clip a local NHDPlus HR geodatabase to a watershed shape for PRMS routing.
+r"""THIS IS A DEPRECIATED MODULE, SEE NHDPLUS_HR
+
+Clip a local NHDPlus HR geodatabase to a watershed shape for PRMS routing.
 
 Workflow:
 
@@ -576,12 +578,10 @@ def main() -> None:
             r"\NHDPLUS_H_1002_HU4_GDB.gdb"
         ),
         watershed_path=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\HUC8\nhdhr.gpkg"
+            r"/PRMS_Gallatin/Domain_Builder/HUC8/nhdhr.gpkg"
         ),
         output_dir=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\HUC8"
+            r"/PRMS_Gallatin/Domain_Builder/HUC8"
         ),
         gpkg_name="nhdhr.gpkg",
         watershed_layer="gallatin_logan",

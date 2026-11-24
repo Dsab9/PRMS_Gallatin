@@ -22,13 +22,13 @@ The intended workflow is:
     prepared_flowlines_topology_repaired
     prepared_catchments_topology_repaired
         ↓
-    Routing.py
+    Reroute.py
         ↓
     model_segments
     model_hrus
     model_catchments
         ↓
-    Route_Orphan_Catchments.py
+    Route_Orphans.py
         ↓
     Strict D8 + elevation-buffer recovery only for residual orphan cases.
 
@@ -1171,7 +1171,7 @@ class JunctionGuidedTopologyRepair:
         """Checks whether receiver eventually reaches a graph terminal.
 
         A terminal is any original graph node with out-degree zero. This does
-        not claim the terminal is the selected PRMS outlet; Routing.py later
+        not claim the terminal is the selected PRMS outlet; Reroute.py later
         determines whether the repaired link reaches the configured outlet.
         """
         if receiver_id not in self.graph:
@@ -2017,21 +2017,15 @@ def main() -> None:
     """Runs junction-guided prepared-flowline topology repair."""
     config = TopologyRepairConfig(
         input_path=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\Domain_Files"
-            r"\PlusHR_UG.gdb"
+            r"/PRMS_Gallatin/Domain_Builder/Domain_Files/PlusHR_UG.gdb"
         ),
 
         output_gpkg_path=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\Domain_Files"
-            r"\PlusHR_UG.gdb"
+            r"/PRMS_Gallatin/Domain_Builder/Domain_Files/PlusHR_UG.gdb"
         ),
 
         output_dir=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\Domain_Files"
-            r"\flowline_topology_repair"
+            r"/PRMS_Gallatin/Domain_Builder/Domain_Files/flowline_topology_repair"
         ),
 
         flowline_layer="prepared_flowlines",
@@ -2048,7 +2042,7 @@ def main() -> None:
 
         require_receiver_reaches_active_network=True,
 
-        # Start True so Routing.py can demonstrate the full upstream-network
+        # Start True so Reroute.py can demonstrate the full upstream-network
         # effect. Set False if you want only high-confidence links applied.
         apply_medium_confidence_repairs=True,
     )
@@ -2074,7 +2068,7 @@ def main() -> None:
         f"{config.receiver_search_distance_m:.1f} m"
     )
 
-    config.output_dir.mkdir(            
+    config.output_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
