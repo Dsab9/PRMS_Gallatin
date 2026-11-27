@@ -16,8 +16,11 @@ The goal is a routed, dendritic surface network:
       segments strung between ditches.
     - Natural reaches that drained into a removed feature ("captured"
       reaches) are reconnected to a natural receiver.
-    - Mapped NHDPlus sinks are kept as sinks. Route_Orphans.py
-      decides later whether any of them should be forced into the network.
+    - Natural reaches that end at a mapped NHDPlus sink (DnHydroSeq = 0) are
+      also reconnected by terrain when ``connect_mapped_sinks`` is on
+      (default). NHD overestimates sinks; a reach whose DEM path reaches the
+      network is connected, and one whose path does not stays a sink.
+      NHDPlus sink catchments with no flowline are left to Route_Orphans.py.
 
 Flowline and catchment routing are resolved together. Every catchment in
 ``natural_catchments`` gets an ``hru_to_source_id`` (the natural flowline its
@@ -36,7 +39,12 @@ HRU drains to) and an ``hru_routing`` method:
     pending_sink            NHDPlus sink catchment
     pending_missing_flowline  no matching prepared flowline
 
-Reconnection methods, tried in configured order for each captured reach:
+Reconnection candidates carry a ``reconnect_reason``: ``captured`` (drained
+into a removed feature), ``mapped_sink`` (ends at a mapped sink), or
+``no_vaa`` (no NHD downstream record). Passthrough is skipped for mapped
+sinks, which have no NHD downstream link to follow.
+
+Reconnection methods, tried in configured order for each candidate:
 
     passthrough
         Follow the original NHD link through removed features to the first
@@ -82,26 +90,18 @@ Reroute.py should read ``natural_flowlines`` and ``natural_catchments``.
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from utils import *
+from utils import lower_columns, write_layer, write_toml
 
 import geopandas as gpd
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 import pandas as pd
-import pyogrio
 import rasterio
 import shapely
-from matplotlib.lines import Line2D
 from pyproj import Transformer
 from rasterio.windows import Window, from_bounds
 from shapely.geometry import LineString, Point
@@ -186,6 +186,9 @@ class NaturalNetworkConfig:
             braided spring creek fed by Gallatin River divergences. Unnamed
             braids are removed. Kept branches are listed in the QA report;
             use ``force_artificial_ids`` to remove any that are braids.
+        connect_mapped_sinks: Also try to reconnect natural reaches that end
+            at a mapped NHDPlus sink. Reaches that cannot be connected stay
+            sinks (``network_status = mapped_sink``).
         methods: Reconnection methods in the order tried.
         passthrough_max_m: Maximum end-to-receiver distance for passthrough.
         dem_max_trace_m: Maximum D8 trace length.
@@ -219,6 +222,7 @@ class NaturalNetworkConfig:
         drop_divergence_branches: bool = True,
         remove_canal_fed: bool = True,
         keep_named_distributaries: bool = True,
+        connect_mapped_sinks: bool = True,
         methods: tuple[str, ...] = ("passthrough", "dem_trace", "extension"),
         passthrough_max_m: float = 150.0,
         dem_max_trace_m: float = 10000.0,
@@ -274,6 +278,7 @@ class NaturalNetworkConfig:
         self.drop_divergence_branches = bool(drop_divergence_branches)
         self.remove_canal_fed = bool(remove_canal_fed)
         self.keep_named_distributaries = bool(keep_named_distributaries)
+        self.connect_mapped_sinks = bool(connect_mapped_sinks)
 
         self.methods = tuple(str(m).lower() for m in methods)
         invalid = set(self.methods) - set(VALID_METHODS)
@@ -282,7 +287,7 @@ class NaturalNetworkConfig:
                 f"Unknown methods {sorted(invalid)}; valid: {VALID_METHODS}"
             )
         if "dem_trace" in self.methods and self.flow_direction is None:
-            if self.remove_artificial:
+            if self.remove_artificial or self.connect_mapped_sinks:
                 raise ValueError(
                     "methods includes 'dem_trace' but no flow_direction "
                     "raster was given. Supply one or remove 'dem_trace'."
@@ -344,6 +349,7 @@ class NaturalNetworkConfig:
             "drop_divergence_branches": self.drop_divergence_branches,
             "remove_canal_fed": self.remove_canal_fed,
             "keep_named_distributaries": self.keep_named_distributaries,
+            "connect_mapped_sinks": self.connect_mapped_sinks,
             "methods": list(self.methods),
             "passthrough_max_m": self.passthrough_max_m,
             "dem_max_trace_m": self.dem_max_trace_m,
@@ -832,29 +838,48 @@ class NaturalNetworkBuilder:
         )
         return graph
 
-    def _captured_reaches(self) -> list[str]:
-        """Returns natural reaches whose original downstream was removed."""
+    def _reconnect_candidates(self) -> dict[str, str]:
+        """Returns natural reaches to reconnect, keyed to their reason.
+
+        captured      original downstream was removed
+        no_vaa        no NHD downstream record (InNetwork = 0)
+        mapped_sink   ends at a mapped sink (only with connect_mapped_sinks)
+        """
         f = self.flowlines
         natural = f.loc[self._natural_ids()]
+        dn_status = natural.get(
+            "dn_status", pd.Series("", index=natural.index)
+        )
 
-        lost = natural["original_to_source_id"].notna() & natural[
+        candidates: dict[str, str] = {}
+
+        captured = natural["original_to_source_id"].notna() & natural[
             "to_source_id"
         ].isna()
+        for source_id in natural.index[captured]:
+            candidates[source_id] = "captured"
 
-        # A natural reach with no VAA link that is not a mapped terminal is
-        # also unconnected and worth an attempt.
-        no_vaa = natural.get("dn_status", pd.Series("", index=natural.index))
-        lost |= no_vaa.eq("not_in_network")
+        for source_id in natural.index[dn_status.eq("not_in_network")]:
+            candidates.setdefault(source_id, "no_vaa")
 
-        return sorted(natural.index[lost])
+        if self.config.connect_mapped_sinks:
+            terminal = dn_status.eq("terminal") & natural[
+                "original_to_source_id"
+            ].isna()
+            for source_id in natural.index[terminal]:
+                candidates.setdefault(source_id, "mapped_sink")
+
+        return dict(sorted(candidates.items()))
 
     def _reconnect(self, graph: nx.DiGraph) -> None:
         """Reconnects captured natural reaches to natural receivers."""
         f = self.flowlines
-        captured = self._captured_reaches()
+        candidates = self._reconnect_candidates()
+        captured = list(candidates)
         f["network_status"] = None
         f["repair_method"] = None
         f["repair_distance_m"] = np.nan
+        f["reconnect_reason"] = f.index.map(candidates)
 
         if not captured:
             return
@@ -879,8 +904,10 @@ class NaturalNetworkBuilder:
 
         for source_id in tqdm(captured, desc="Reconnecting", unit="reach"):
             excluded = nx.ancestors(graph, source_id) | {source_id}
+            reason = candidates[source_id]
             record = {
                 "source_id": source_id,
+                "reconnect_reason": reason,
                 "original_to_source_id": f.at[source_id,
                                               "original_to_source_id"],
                 "removed_receiver_class": self._removed_class(source_id),
@@ -892,6 +919,10 @@ class NaturalNetworkBuilder:
             }
 
             for method in self.config.methods:
+                # Mapped sinks have no NHD downstream link to pass through.
+                if method == "passthrough" and reason == "mapped_sink":
+                    continue
+
                 if method == "passthrough":
                     result = self._try_passthrough(source_id, excluded)
                 elif method == "dem_trace":
@@ -933,7 +964,9 @@ class NaturalNetworkBuilder:
                 )
                 break
 
-            if record["receiver_source_id"] is None:
+            # A mapped sink that cannot be connected stays a sink; _finalize
+            # labels it mapped_sink. Other failures are unresolved.
+            if record["receiver_source_id"] is None and reason != "mapped_sink":
                 f.at[source_id, "network_status"] = "unresolved"
 
             record["attempts"] = "; ".join(record["attempts"])
@@ -1349,6 +1382,13 @@ class NaturalNetworkBuilder:
         }
 
         if not repairs.empty:
+            report["reconnect_by_reason"] = {
+                str(reason): {
+                    "candidates": int(len(group)),
+                    "connected": int(group["method"].notna().sum()),
+                }
+                for reason, group in repairs.groupby("reconnect_reason")
+            }
             accepted = repairs[repairs["method"].notna()]
             report["repair_distance_m"] = {
                 method: {
@@ -1357,8 +1397,14 @@ class NaturalNetworkBuilder:
                 }
                 for method, group in accepted.groupby("method")
             }
+            failed = repairs["method"].isna()
             report["unresolved_ids"] = repairs.loc[
-                repairs["method"].isna(), "source_id"
+                failed & (repairs["reconnect_reason"] != "mapped_sink"),
+                "source_id",
+            ].tolist()
+            report["sinks_left_unconnected_ids"] = repairs.loc[
+                failed & (repairs["reconnect_reason"] == "mapped_sink"),
+                "source_id",
             ].tolist()
 
         return report
@@ -1376,7 +1422,8 @@ class NaturalNetworkBuilder:
         natural = f[f["flow_class"] == "natural"].copy()
         removed = f[f["flow_class"] != "natural"].copy()
 
-        repair_columns = ["source_id", "original_to_source_id",
+        repair_columns = ["source_id", "reconnect_reason",
+                          "original_to_source_id",
                           "removed_receiver_class", "receiver_source_id",
                           "method", "distance_m", "attempts"]
         repairs = pd.DataFrame(self.repairs, columns=repair_columns + ["geometry"])
@@ -1414,70 +1461,6 @@ class NaturalNetworkBuilder:
         write_toml(snapshot, cfg.qa_dir / "natural_network_config.toml")
 
         self._plot(natural, removed, repair_layer, catchments)
-
-    def _plot(
-        self,
-        natural: gpd.GeoDataFrame,
-        removed: gpd.GeoDataFrame,
-        repairs: gpd.GeoDataFrame,
-        catchments: gpd.GeoDataFrame,
-    ) -> None:
-        """Saves an overview map of the natural network and repairs."""
-        figure, axis = plt.subplots(figsize=(14, 16))
-
-        role_colors = {
-            "removed_artificial": "#F3D9B1",
-            "removed_divergence": "#DCD3EA",
-            "removed_canal_fed": "#E8E0C0",
-            "nhd_sink": "#C9DDF0",
-            "missing_flowline": "#F2B8B5",
-        }
-        for role, color in role_colors.items():
-            subset = catchments[catchments["network_role"] == role]
-            if not subset.empty:
-                subset.plot(ax=axis, color=color, linewidth=0, zorder=0)
-
-        if not removed.empty:
-            removed.plot(ax=axis, color="#B0B0B0", linewidth=0.5,
-                         linestyle="--", zorder=1)
-
-        reaching = natural["reaches_outlet"] == 1
-        natural[reaching].plot(ax=axis, color="#1F5FA8", linewidth=0.6,
-                               zorder=2)
-        if (~reaching).any():
-            natural[~reaching].plot(ax=axis, color="#D55E00", linewidth=0.9,
-                                    zorder=3)
-
-        method_colors = {"passthrough": "#009E73", "dem_trace": "#CC79A7",
-                         "extension": "#E69F00"}
-        if not repairs.empty:
-            for method, color in method_colors.items():
-                subset = repairs[repairs["method"] == method]
-                if not subset.empty:
-                    subset.plot(ax=axis, color=color, linewidth=2.0, zorder=4)
-            failed = repairs[repairs["method"].isna()]
-            if not failed.empty:
-                failed.plot(ax=axis, color="#B00020", linewidth=1.2,
-                            linestyle=":", zorder=4)
-
-        handles = [
-            Line2D([0], [0], color="#1F5FA8", lw=1.5, label="Natural, reaches outlet"),
-            Line2D([0], [0], color="#D55E00", lw=1.5, label="Natural, not reaching outlet"),
-            Line2D([0], [0], color="#B0B0B0", lw=1.5, ls="--", label="Removed flowline"),
-            Line2D([0], [0], color="#009E73", lw=2.5, label="Repair: passthrough"),
-            Line2D([0], [0], color="#CC79A7", lw=2.5, label="Repair: DEM trace"),
-            Line2D([0], [0], color="#E69F00", lw=2.5, label="Repair: extension"),
-            Line2D([0], [0], color="#B00020", lw=1.5, ls=":", label="Failed attempt"),
-        ]
-        axis.legend(handles=handles, loc="upper right", framealpha=0.95)
-        axis.set_title("Natural dendritic network", fontsize=15,
-                       fontweight="bold")
-        axis.set_axis_off()
-        axis.set_aspect("equal")
-        figure.tight_layout()
-        figure.savefig(self.config.qa_dir / "natural_network_map.png",
-                       dpi=250, bbox_inches="tight")
-        plt.close(figure)
 
 
 # =============================================================================

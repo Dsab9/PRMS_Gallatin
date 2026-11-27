@@ -13,6 +13,9 @@ Inputs (same GeoPackage):
     natural_catchments
         catchment_id, source_id, network_role, hru_to_source_id,
         hru_routing.
+    natural_repairs (optional)
+        Reconnection geometry for repaired reaches (DEM traces, extensions,
+        passthrough connectors).
     prepared_waterbodies (optional)
         Clipped to the catchment footprint, with ftype.
 
@@ -22,10 +25,35 @@ Segments:
     ``to_segment_id`` is greater than its ``segment_id`` (PRMS convention).
     ``seg_length_m`` is the flowline length plus, for repaired reaches, the
     reconnection distance, so the new flow path has travel length even though
-    it is not a separate segment.
+    it is not a separate segment. With ``extend_segment_geometry`` the
+    repaired segment's geometry also includes its reconnection path, so the
+    drawn segment matches ``seg_length_m``; the path alone is kept in
+    ``model_repairs``.
 
-HRUs:
-    Every catchment, with a stable ``hru_id``. ``hru_segment`` is the segment
+Catchments and HRUs:
+    ``model_catchments`` keeps every field from natural_catchments
+    (including ``to_source_id``, the final downstream flowline of each
+    catchment's own flowline, and ``hru_to_source_id``) and adds the routing
+    fields below plus segment IDs. ``model_hrus`` is the same set of polygons
+    with a trimmed PRMS-only table, joinable on ``catchment_id``.
+
+    ``to_catchment_id`` is the downstream catchment for catchment-based
+    routing (for example an interactive model that routes through
+    catchments selected from a flowline):
+
+        own_flowline catchments   the catchment of the next downstream
+                                  flowline that has one (flowlines without a
+                                  catchment, such as some connectors, are
+                                  skipped)
+        preserved catchments      the catchment of the receiving flowline
+        pending catchments        none until Route_Orphans.py assigns them
+        outlet catchment          none
+
+    Reconnection traces are part of the reach they start from (its segment
+    geometry), never separate features, so selecting a trace selects that
+    reach, and catchment routing starts from that reach's catchment.
+
+    Every catchment gets a stable ``hru_id``. ``hru_segment`` is the segment
     of the catchment's ``hru_to_source_id`` when that flowline is a segment,
     otherwise 0. ``routing_status`` says which:
 
@@ -40,8 +68,9 @@ HRUs:
 
 Outputs:
 
-    model_segments, model_hrus, model_waterbodies   (GeoPackage layers)
-    segments.csv, hru_to_segment.csv                (data_dir)
+    model_segments, model_repairs, model_catchments, model_hrus,
+    model_waterbodies                               (GeoPackage layers)
+    segments.csv, catchments.csv, hru_to_segment.csv  (data_dir)
     domain_qa/routing_qa.json, domain_qa/routing_config.toml
 """
 
@@ -52,19 +81,60 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from utils import *
+# Shared helpers (PROJ setup, pyogrio writer, TOML writer, column helpers).
+from utils import lower_columns, write_layer, write_toml
 
 import geopandas as gpd
 import networkx as nx
 import numpy as np
 import pandas as pd
 import pyogrio
+import shapely
 from tqdm import tqdm
 
 SQ_M_PER_ACRE = 4046.8564224
 
-# Layers written by the previous Reroute.py that this version no longer uses.
-LEGACY_LAYERS = ("model_catchments", "unrouted_catchments")
+# Layers written by the previous Routing.py that this version no longer uses.
+LEGACY_LAYERS = ("unrouted_catchments",)
+
+
+# =============================================================================
+# Geometry helpers
+# =============================================================================
+
+
+def extend_line(flowline, path):
+    """Appends a reconnection path to the downstream end of a flowline.
+
+    NHDPlus HR flowlines are often single-part MultiLineStrings and are
+    digitized downstream; the path starts at the flowline's downstream end.
+    Coordinates are concatenated directly rather than unioned, because a
+    union nodes the line wherever a D8 staircase touches the flowline again.
+    Falls back to keeping both parts when the endpoints do not meet.
+    """
+    line = flowline
+    if line.geom_type == "MultiLineString":
+        merged = shapely.line_merge(line)
+        line = merged
+
+    if path is None or path.is_empty:
+        return flowline
+
+    path_parts = list(getattr(path, "geoms", [path]))
+    first = path_parts[0]
+
+    if line.geom_type == "LineString":
+        end = shapely.Point(line.coords[-1])
+        start = shapely.Point(first.coords[0])
+        if end.distance(start) < 1e-3:
+            coords = list(line.coords) + list(first.coords)[1:]
+            extended = shapely.LineString(coords)
+            if len(path_parts) == 1:
+                return extended
+            return shapely.MultiLineString([extended] + path_parts[1:])
+
+    parts = list(getattr(line, "geoms", [line])) + path_parts
+    return shapely.MultiLineString(parts)
 
 
 # =============================================================================
@@ -84,6 +154,9 @@ class RoutingConfig:
         flowline_layer: Natural flowline layer name.
         catchment_layer: Natural catchment layer name.
         waterbody_layer: Optional waterbody layer name.
+        repair_layer: Optional reconnection-geometry layer name.
+        extend_segment_geometry: Append each repaired segment's accepted
+            reconnection path to its geometry.
         work_crs: Projected CRS for lengths and areas.
         add_repair_length: Add ``repair_distance_m`` to the length of
             repaired segments.
@@ -93,8 +166,8 @@ class RoutingConfig:
             waterbody layer has no ftype field.
         min_hru_area_m2: HRUs smaller than this are flagged (``small_hru``),
             not removed.
-        remove_legacy_layers: Delete ``model_catchments`` and
-            ``unrouted_catchments`` left by the previous Reroute.py.
+        remove_legacy_layers: Delete ``unrouted_catchments`` left by the
+            original Routing.py.
     """
 
     def __init__(
@@ -105,6 +178,8 @@ class RoutingConfig:
         flowline_layer: str = "natural_flowlines",
         catchment_layer: str = "natural_catchments",
         waterbody_layer: str = "prepared_waterbodies",
+        repair_layer: str = "natural_repairs",
+        extend_segment_geometry: bool = True,
         work_crs: str = "EPSG:5070",
         add_repair_length: bool = True,
         waterbody_ftypes: tuple[int, ...] = (390, 436),
@@ -124,6 +199,8 @@ class RoutingConfig:
         self.flowline_layer = str(flowline_layer)
         self.catchment_layer = str(catchment_layer)
         self.waterbody_layer = str(waterbody_layer)
+        self.repair_layer = str(repair_layer)
+        self.extend_segment_geometry = bool(extend_segment_geometry)
         self.work_crs = str(work_crs)
         self.add_repair_length = bool(add_repair_length)
         self.waterbody_ftypes = tuple(int(v) for v in waterbody_ftypes)
@@ -149,6 +226,8 @@ class RoutingConfig:
             "flowline_layer": self.flowline_layer,
             "catchment_layer": self.catchment_layer,
             "waterbody_layer": self.waterbody_layer,
+            "repair_layer": self.repair_layer,
+            "extend_segment_geometry": self.extend_segment_geometry,
             "work_crs": self.work_crs,
             "add_repair_length": self.add_repair_length,
             "waterbody_ftypes": list(self.waterbody_ftypes),
@@ -183,6 +262,7 @@ class DendriticRouter:
         self.flowlines = gpd.GeoDataFrame()
         self.catchments = gpd.GeoDataFrame()
         self.waterbodies = gpd.GeoDataFrame()
+        self.repairs = gpd.GeoDataFrame()
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -199,12 +279,13 @@ class DendriticRouter:
         outlet = self._select_outlet()
         graph = self._graph()
         segments = self._build_segments(graph, outlet)
+        repairs = self._segment_repairs(segments)
         hrus = self._build_hrus(segments)
 
         segments, hrus, waterbodies = self._add_waterbodies(segments, hrus)
 
         report = self._report(graph, outlet, segments, hrus)
-        self._write(segments, hrus, waterbodies, report)
+        self._write(segments, repairs, hrus, waterbodies, report)
 
         return report
 
@@ -268,6 +349,20 @@ class DendriticRouter:
         self.catchments = catchments
         self.waterbodies = self._read(self.config.waterbody_layer,
                                       required=False)
+
+        repairs = self._read(self.config.repair_layer, required=False)
+        if not repairs.empty and {"source_id", "method"}.issubset(
+            repairs.columns
+        ):
+            repairs["source_id"] = repairs["source_id"].astype(str)
+            repairs = repairs[
+                repairs["method"].notna()
+                & repairs.geometry.notna()
+                & ~repairs.geometry.is_empty
+            ]
+            self.repairs = repairs.drop_duplicates("source_id").set_index(
+                "source_id", drop=False
+            )
 
     # ------------------------------------------------------------------
     # Segments
@@ -353,7 +448,43 @@ class DendriticRouter:
             segments["geom_length_m"] + segments["repair_length_m"]
         )
 
+        segments["geometry_extended"] = 0
+        if self.config.extend_segment_geometry and not self.repairs.empty:
+            for index in segments.index[segments["repair_length_m"] > 0]:
+                source_id = segments.at[index, "source_id"]
+                if source_id not in self.repairs.index:
+                    continue
+                path = self.repairs.at[source_id, "geometry"]
+                segments.at[index, "geometry"] = extend_line(
+                    segments.at[index, "geometry"], path
+                )
+                segments.at[index, "geometry_extended"] = 1
+
         return segments
+
+    def _segment_repairs(self, segments: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+        """Returns accepted reconnection paths tagged with segment IDs."""
+        if self.repairs.empty:
+            return gpd.GeoDataFrame(geometry=[], crs=self.config.work_crs)
+
+        lookup = segments.set_index("source_id")
+        repairs = self.repairs[
+            self.repairs["source_id"].isin(lookup.index)
+        ].copy()
+
+        repairs["segment_id"] = repairs["source_id"].map(lookup["segment_id"])
+        repairs["to_segment_id"] = repairs["source_id"].map(
+            lookup["to_segment_id"]
+        )
+        repairs["path_length_m"] = repairs.geometry.length
+
+        keep = [c for c in (
+            "segment_id", "to_segment_id", "source_id", "receiver_source_id",
+            "reconnect_reason", "method", "distance_m", "path_length_m",
+            "attempts", "geometry",
+        ) if c in repairs.columns]
+
+        return repairs[keep].reset_index(drop=True)
 
     # ------------------------------------------------------------------
     # HRUs
@@ -370,9 +501,27 @@ class DendriticRouter:
             hrus["hru_to_source_id"].map(source_to_segment).fillna(0)
             .astype(int)
         )
+        # Segment of the catchment's own flowline, and of that flowline's
+        # downstream flowline (0 if not a segment).
+        hrus["segment_id"] = (
+            hrus["source_id"].map(source_to_segment).fillna(0).astype(int)
+        )
+        if "to_source_id" in hrus.columns:
+            hrus["to_source_id"] = hrus["to_source_id"].map(
+                lambda v: None if v is None or (isinstance(v, float)
+                                                and np.isnan(v)) else str(v)
+            )
+            hrus["to_segment_id"] = (
+                hrus["to_source_id"].map(source_to_segment).fillna(0)
+                .astype(int)
+            )
 
         routed = hrus["hru_segment"] > 0
         pending = hrus["hru_routing"].astype(str).str.startswith("pending")
+
+        to_catchment, hops = self._to_catchments(hrus, source_to_segment)
+        hrus["to_catchment_id"] = to_catchment
+        hrus["to_catchment_hops"] = hops
 
         hrus["routing_status"] = np.where(
             routed,
@@ -402,6 +551,55 @@ class DendriticRouter:
         hrus["hru_id"] = np.arange(1, len(hrus) + 1)
 
         return hrus
+
+    def _to_catchments(
+        self,
+        hrus: gpd.GeoDataFrame,
+        source_to_segment: dict[str, int],
+    ) -> tuple[list[str | None], list[int]]:
+        """Resolves each catchment's downstream catchment.
+
+        Walks the final flowline network from the catchment's starting
+        flowline (its own flowline's downstream link, or its receiver for
+        preserved catchments) until a flowline that owns a catchment is
+        reached. Returns the catchment IDs and the number of catchment-less
+        flowlines skipped (-1 when there is none).
+        """
+        f = self.flowlines
+        to_map = dict(zip(f.index, f["to_source_id"]))
+        catchment_of = dict(zip(hrus["source_id"], hrus["catchment_id"]))
+
+        def resolve(start: str | None, own: str) -> tuple[str | None, int]:
+            node, hops, seen = start, 0, {own}
+            while node is not None and node not in seen:
+                seen.add(node)
+                if node in catchment_of and catchment_of[node] != own:
+                    return catchment_of[node], hops
+                node = to_map.get(node)
+                hops += 1
+            return None, -1
+
+        results: list[str | None] = []
+        hop_counts: list[int] = []
+
+        for catchment_id, routing, own_source, receiver in zip(
+            hrus["catchment_id"], hrus["hru_routing"], hrus["source_id"],
+            hrus["hru_to_source_id"],
+        ):
+            if routing == "own_flowline":
+                start = to_map.get(own_source)
+            elif str(routing).startswith("preserved") and receiver:
+                start = receiver
+            else:
+                results.append(None)
+                hop_counts.append(-1)
+                continue
+
+            found, hops = resolve(start, catchment_id)
+            results.append(found)
+            hop_counts.append(hops)
+
+        return results, hop_counts
 
     # ------------------------------------------------------------------
     # Waterbodies
@@ -484,6 +682,27 @@ class DendriticRouter:
 
         own_catchment = set(self.catchments["source_id"])
 
+        # Catchment graph for catchment-based routing.
+        catchment_graph = nx.DiGraph()
+        catchment_graph.add_nodes_from(hrus["catchment_id"])
+        catchment_graph.add_edges_from(
+            (c, t) for c, t in zip(hrus["catchment_id"],
+                                   hrus["to_catchment_id"]) if t
+        )
+        outlet_catchment = hrus.loc[
+            hrus["source_id"] == outlet, "catchment_id"
+        ]
+        routed_catchments = hrus.loc[
+            hrus["routing_status"] == "routed", "catchment_id"
+        ]
+        if not outlet_catchment.empty:
+            reach = nx.ancestors(
+                catchment_graph, outlet_catchment.iloc[0]
+            ) | {outlet_catchment.iloc[0]}
+            routed_not_reaching = int((~routed_catchments.isin(reach)).sum())
+        else:
+            routed_not_reaching = int(len(routed_catchments))
+
         report: dict[str, Any] = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "outlet_source_id": outlet,
@@ -494,6 +713,15 @@ class DendriticRouter:
                 (segments["to_segment_id"] == 0).sum() == 1
             ),
             "segment_order_upstream_first": order_ok,
+            "catchment_graph_is_dag": bool(
+                nx.is_directed_acyclic_graph(catchment_graph)
+            ),
+            "routed_catchments_not_reaching_outlet_catchment": (
+                routed_not_reaching
+            ),
+            "to_catchment_via_catchmentless_flowline": int(
+                (hrus["to_catchment_hops"] > 0).sum()
+            ),
             "segments_without_own_hru": int(
                 (~segments["source_id"].isin(own_catchment)).sum()
             ),
@@ -502,6 +730,9 @@ class DendriticRouter:
             ),
             "repaired_segments_lengthened": int(
                 (segments["repair_length_m"] > 0).sum()
+            ),
+            "segments_with_extended_geometry": int(
+                segments["geometry_extended"].sum()
             ),
             "repair_length_added_km": round(
                 float(segments["repair_length_m"].sum()) / 1000.0, 3
@@ -539,6 +770,7 @@ class DendriticRouter:
     def _write(
         self,
         segments: gpd.GeoDataFrame,
+        repairs: gpd.GeoDataFrame,
         hrus: gpd.GeoDataFrame,
         waterbodies: gpd.GeoDataFrame,
         report: dict[str, Any],
@@ -553,21 +785,35 @@ class DendriticRouter:
             "network_status", "repair_method", "source_name", "ftype",
             "class_reason", "stream_order", "slope", "min_elev_m",
             "max_elev_m", "natural_upstream_area_km2", "drainage_area_km2",
-            "waterbody_id", "in_waterbody", "geometry",
+            "waterbody_id", "in_waterbody", "geometry_extended", "geometry",
         ]
+        # PRMS-only HRU table; join to model_catchments on catchment_id.
         hru_fields = [
-            "hru_id", "hru_segment", "catchment_id", "source_id",
-            "hru_to_source_id", "routing_status", "hru_routing",
-            "network_role", "receiver_status", "hru_area_m2",
-            "hru_area_acres", "waterbody_frac", "small_hru", "geometry",
+            "hru_id", "hru_segment", "catchment_id", "routing_status",
+            "hru_area_m2", "hru_area_acres", "waterbody_frac", "small_hru",
+            "geometry",
         ]
 
         segment_out = segments[[c for c in segment_fields
                                 if c in segments.columns]]
         hru_out = hrus[[c for c in hru_fields if c in hrus.columns]]
 
+        # Full catchment table: everything natural_catchments carried, plus
+        # routing fields, with the IDs and status up front.
+        lead = [c for c in (
+            "hru_id", "catchment_id", "source_id", "to_source_id",
+            "hru_to_source_id", "to_catchment_id", "to_catchment_hops",
+            "segment_id", "to_segment_id", "hru_segment",
+            "routing_status", "hru_routing", "network_role",
+            "flowline_status", "receiver_status",
+        ) if c in hrus.columns]
+        catchment_out = hrus[lead + [c for c in hrus.columns
+                                     if c not in lead]]
+
         layers = {
             "model_segments": segment_out,
+            "model_repairs": repairs,
+            "model_catchments": catchment_out,
             "model_hrus": hru_out,
             "model_waterbodies": waterbodies,
         }
@@ -580,6 +826,9 @@ class DendriticRouter:
 
         segment_out.drop(columns="geometry").to_csv(
             cfg.data_dir / "segments.csv", index=False
+        )
+        catchment_out.drop(columns="geometry").to_csv(
+            cfg.data_dir / "catchments.csv", index=False
         )
         hru_out.drop(columns="geometry").to_csv(
             cfg.data_dir / "hru_to_segment.csv", index=False
@@ -594,7 +843,7 @@ class DendriticRouter:
         write_toml(snapshot, cfg.qa_dir / "routing_config.toml")
 
     def _remove_legacy_layers(self) -> None:
-        """Deletes layers from the previous Reroute.py so they cannot be
+        """Deletes layers from the previous Routing.py so they cannot be
         mistaken for current output."""
         available = {
             name for name, _ in pyogrio.list_layers(self.config.gpkg_path)
@@ -630,6 +879,7 @@ def main() -> None:
         ),
         gpkg_name="nhdhr.gpkg",
         add_repair_length=True,
+        extend_segment_geometry=True,
     )
 
     report = DendriticRouter(config).build()
