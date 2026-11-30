@@ -38,6 +38,11 @@ never touch the GeoPackage:
         catchment_id and the polygon as WKB (``include_geometry``), in
         ``work_crs`` (recorded in metadata). Optionally simplified to keep
         statewide databases small.
+    huc12_outline
+        One row per HUC12: the dissolved outline of all its catchments
+        (``include_geometry``). get_watershed uses it for HUC12s taken whole,
+        instead of dissolving their catchments on every query. Built from
+        catchments, not WBD polygons, so it fits catchment edges exactly.
     ditch_parts, ditch_part_geometry
         One row per polygon part of each ditch catchment, from the refactor
         step's ``cracked_ditches`` layer (``include_ditch_parts``). Parts
@@ -501,6 +506,59 @@ class DatabaseBuilder:
         })
         return huc_table, links
 
+    def _write_back(self, catchments: gpd.GeoDataFrame) -> None:
+        """Writes the HUC12 fields back to the GeoPackage catchment layer.
+
+        Optional and last: the database is already complete, so a failure
+        here (for example the layer open in ArcGIS Pro or QGIS) is reported
+        as a warning rather than failing the build.
+        """
+        cfg = self.config
+        problem = self._layer_conflict()
+        if problem:
+            tqdm.write(f"WARNING: {problem} The database is complete; the "
+                       f"HUC12 fields were not written back to "
+                       f"{cfg.catchment_layer}.")
+            return
+        try:
+            layer = catchments.reset_index(drop=True)
+            write_layer(gpd.GeoDataFrame(layer, crs=cfg.work_crs),
+                        cfg.gpkg_path, cfg.catchment_layer)
+        except Exception as error:  # noqa: BLE001 - optional step
+            tqdm.write(
+                f"WARNING: could not write the HUC12 fields back to "
+                f"{cfg.catchment_layer} in {cfg.gpkg_name} "
+                f"({type(error).__name__}). The database is complete. Most "
+                "often the layer is open in ArcGIS Pro or QGIS: close it "
+                "(or remove it from the map) and rerun, or set "
+                "update_catchment_layer=False."
+            )
+
+    def _layer_conflict(self) -> str | None:
+        """Explains a table/layer mismatch that would block the write.
+
+        GeoPackage tables are matched case-insensitively by SQLite but
+        layers case-sensitively by GDAL; a table saved under another case
+        (for example by ArcGIS) blocks a replace.
+        """
+        cfg = self.config
+        import sqlite3 as _sqlite3
+        layers = {name for name, _ in pyogrio.list_layers(cfg.gpkg_path)}
+        with _sqlite3.connect(cfg.gpkg_path) as gpkg:
+            tables = [r[0] for r in gpkg.execute(
+                "SELECT name FROM sqlite_master WHERE type IN "
+                "('table', 'view') AND lower(name) = lower(?)",
+                (cfg.catchment_layer,))]
+        for table in tables:
+            if table != cfg.catchment_layer and table in layers:
+                return (f"the GeoPackage has a layer named '{table}', which "
+                        f"differs from '{cfg.catchment_layer}' only by case.")
+            if table not in layers:
+                return (f"the GeoPackage has a table '{table}' that GDAL does "
+                        "not list as a layer (often left by an interrupted "
+                        "write or created by another program).")
+        return None
+
     # ------------------------------------------------------------------
     # Ditch parts
     # ------------------------------------------------------------------
@@ -669,6 +727,19 @@ class DatabaseBuilder:
                 db.execute("CREATE UNIQUE INDEX ix_g_id ON "
                            "catchment_geometry(catchment_id)")
 
+            if cfg.include_geometry:
+                import shapely
+                outline = []
+                for huc, group in tqdm(catchments.groupby("huc12"),
+                                       desc="HUC12 outlines", unit="huc12"):
+                    shape = shapely.union_all(shapes.loc[group.index].values)
+                    outline.append({"huc12": huc,
+                                    "area_km2": float(shape.area / 1e6),
+                                    "wkb": shape.wkb})
+                pd.DataFrame(outline).to_sql("huc12_outline", db, index=False)
+                db.execute("CREATE UNIQUE INDEX ix_ho_huc ON "
+                           "huc12_outline(huc12)")
+
             if parts is not None:
                 attributes = pd.DataFrame(parts.drop(columns="geometry"))
                 for column in attributes.columns:
@@ -728,9 +799,7 @@ class DatabaseBuilder:
                 tqdm.write("Parquet skipped: install pyarrow to enable it.")
 
         if cfg.update_catchment_layer:
-            layer = catchments.reset_index(drop=True)
-            write_layer(gpd.GeoDataFrame(layer, crs=cfg.work_crs),
-                        cfg.gpkg_path, cfg.catchment_layer)
+            self._write_back(catchments)
 
         (cfg.qa_dir / "database_qa.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"

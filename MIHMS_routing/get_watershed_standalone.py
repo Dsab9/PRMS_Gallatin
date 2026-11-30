@@ -14,12 +14,17 @@ watershed is assembled in three steps:
        it. Other crossings (minor catchments, or ones draining across the
        side of a HUC12 where WBD and NHD disagree) are walked catchment by
        catchment. If the selected catchment is its HUC12's main outlet, its
-       whole HUC12 is taken at once. Approximate where WBD boundaries and
+       whole HUC12 is taken at once. Catchments outside the whole HUC12s
+       that drain into them are still walked, so drainage that leaves a
+       HUC12 through a neighbor and comes back is not lost. Approximate where WBD boundaries and
        catchment drainage disagree.
 
        With ``exclude_artificial`` (default), catchments whose water reaches
        the network through a ditch (``behind_artificial`` in the database)
-       are left out, and the walk does not continue upstream of them.
+       are left out of the catchment-by-catchment walk, and it does not
+       continue upstream of them. HUC12s taken whole include every
+       catchment in them, canals included (``whole_huc12_includes_ditches``,
+       default on), so trusting a HUC12 boundary leaves no canal holes.
 
     2. Trace contributors (``add_trace_contributors``). When the refactor
        step reconnected a natural reach across canals, it recorded the
@@ -30,13 +35,21 @@ watershed is assembled in three steps:
        catchments (ditch parts always are).
 
     3. Canal fill (``fill_canals``). For each HUC12 walked catchment by
-       catchment, the footprint is the outline of the watershed's
-       catchments and parts there, holes filled, buffered outward by
+       catchment, and its WBD neighbors not taken whole, the footprint is
+       the outline of the watershed's catchments and parts in that HUC12
+       and HUC12s within ``fill_context_steps`` WBD links (default 2),
+       holes filled, buffered outward by
        ``fill_buffer_m``. Any other non-sink catchment in that HUC12 with
        at least ``fill_min_inside`` of its area inside the footprint
        (1.0 = completely within) is added; with ditch parts in use, ditch
        catchments are tested part by part. One pass, so the boundary
        cannot creep outward. HUC12s taken whole are not checked.
+
+Speed: when the database has the ``huc12_outline`` table (each HUC12's
+dissolved catchment outline, from Build_Database.py), HUC12s taken whole use
+their stored outline in the watershed outline and the canal-fill footprint,
+so only the walked catchments are dissolved at query time. Without it,
+catchments are dissolved as before.
 
 Ditch parts (``use_ditch_parts``): when the database has the ``ditch_parts``
 table (cracked ditch catchments, one row per polygon part), steps 2 and 3
@@ -118,7 +131,11 @@ class WatershedConfig:
         db_dir: Folder containing the database.
         db_name: SQLite database file name.
         exclude_artificial: Leave out catchments that drain through a
-            ditch, and do not walk upstream of them.
+            ditch during the catchment-by-catchment walk, and do not walk
+            upstream of them.
+        whole_huc12_includes_ditches: HUC12s taken whole include all their
+            catchments, ditch drainage included. False applies
+            ``exclude_artificial`` inside whole HUC12s too (leaves holes).
         use_ditch_parts: Use cracked ditch parts (``ditch_parts`` table) in
             place of whole ditch catchments for trace contributors and the
             canal fill. Ignored if the database has no parts.
@@ -131,6 +148,9 @@ class WatershedConfig:
         fill_buffer_m: Outward buffer applied to the footprint.
         fill_min_inside: Share of a candidate's area that must lie within
             the footprint for it to be added (1.0 = completely within).
+        fill_context_steps: WBD links around each checked HUC12 whose
+            watershed catchments form the footprint (2 catches holes
+            enclosed with help from neighbors of neighbors).
     """
 
     def __init__(
@@ -138,12 +158,14 @@ class WatershedConfig:
         db_dir: str | Path,
         db_name: str = "domain.sqlite",
         exclude_artificial: bool = True,
+        whole_huc12_includes_ditches: bool = True,
         use_ditch_parts: bool = True,
         add_trace_contributors: bool = True,
         trace_contributors_exclude_ditches: bool = True,
         fill_canals: bool = True,
         fill_buffer_m: float = 50.0,
         fill_min_inside: float = 1.0,
+        fill_context_steps: int = 2,
     ) -> None:
         """Initializes and validates query settings."""
         self.db_dir = Path(db_dir)
@@ -153,6 +175,7 @@ class WatershedConfig:
                 f"Database not found: {self.db_path}. Run Build_Database.py."
             )
         self.exclude_artificial = bool(exclude_artificial)
+        self.whole_huc12_includes_ditches = bool(whole_huc12_includes_ditches)
         self.use_ditch_parts = bool(use_ditch_parts)
         self.add_trace_contributors = bool(add_trace_contributors)
         self.trace_contributors_exclude_ditches = bool(
@@ -160,6 +183,7 @@ class WatershedConfig:
         self.fill_canals = bool(fill_canals)
         self.fill_buffer_m = float(fill_buffer_m)
         self.fill_min_inside = float(fill_min_inside)
+        self.fill_context_steps = int(fill_context_steps)
         if not 0.0 < self.fill_min_inside <= 1.0:
             raise ValueError("fill_min_inside must be in (0, 1].")
 
@@ -385,8 +409,18 @@ class WatershedFinder:
         )
 
     def watershed_polygon(self, shed: Watershed) -> gpd.GeoDataFrame:
-        """Returns the dissolved watershed outline."""
-        shapes = self.watershed_catchments(shed)
+        """Returns the dissolved watershed outline.
+
+        Whole HUC12s use stored outlines when the database has them.
+        """
+        self._load_graph()
+        whole = set(shed.whole_huc12s) if self._has_outlines() else set()
+        pieces = list(self._huc_outlines(sorted(whole)).values())
+        rest = [c for c in shed.catchment_ids
+                if self._huc_of.get(c) not in whole]
+        pieces += list(self._shapes(rest).geometry.values)
+        pieces += list(self._part_shapes(shed.part_ids).geometry.values)
+        outline = shapely.union_all(pieces)
         return gpd.GeoDataFrame(
             [{"flowline_id": shed.flowline_id,
               "catchments": len(shed.catchment_ids),
@@ -398,7 +432,7 @@ class WatershedFinder:
               "filled_canals": len(shed.filled_canal_ids),
               "filled_parts": len(shed.filled_part_ids),
               "filled_canal_area_km2": shed.filled_canal_area_km2}],
-            geometry=[shapes.geometry.union_all()], crs=shapes.crs,
+            geometry=[outline], crs=self._crs(),
         )
 
     def write_geojson(
@@ -471,53 +505,85 @@ class WatershedFinder:
     # ------------------------------------------------------------------
 
     def _walk(self, starts: list[str]) -> tuple[set[str], list[str]]:
-        """Approximate upstream set that trusts HUC12 boundaries."""
+        """Approximate upstream set that trusts HUC12 boundaries.
+
+        One queue of catchments to walk. Taking a HUC12 whole also queues
+        every catchment outside the whole HUC12s that drains into one of its
+        catchments, so drainage that leaves a HUC12 through a neighbor taken
+        whole and comes back is still walked.
+        """
         ids: set[str] = set()
         whole: set[str] = set()
+        queue: deque[str] = deque()
+        homes = {self._huc_of[s] for s in starts}
 
-        def take_hucs(first: str, home: str | None) -> None:
+        def take_hucs(first: str) -> None:
             stack = [first]
+            taken: list[str] = []
             while stack:
                 huc = stack.pop()
-                # Never take the starting HUC12 whole through the graph (a
-                # WBD link looping back); it is walked catchment by
-                # catchment instead.
-                if huc in whole or huc == home:
+                if huc in whole:
                     continue
                 whole.add(huc)
-                ids.update(self._natural_members.get(huc, ()))
-                stack.extend(self._huc_upstream.get(huc, ()))
+                taken.append(huc)
+                ids.update(self._whole_members.get(huc, ()))
+                # Never pull a starting HUC12 in through the graph (a WBD
+                # link looping back); it is walked catchment by catchment.
+                stack.extend(h for h in self._huc_upstream.get(huc, ())
+                             if h not in homes)
+            # Catchments outside the whole HUC12s that drain into them.
+            for huc in taken:
+                for member in self._whole_members.get(huc, ()):
+                    for up in self._upstream.get(member, ()):
+                        if (self._huc_of.get(up) not in whole
+                                and up not in ids and not self._skip(up)):
+                            queue.append(up)
 
         for start in starts:
             home = self._huc_of[start]
-            if self._main_outlet.get(home) == start:
-                take_hucs(home, None)  # selected catchment is the outlet
+            if self._main_outlet.get(home) == start and home not in whole:
+                homes.discard(home)
+                take_hucs(home)  # selected catchment is the outlet
                 ids.add(start)
-                continue
+            else:
+                queue.append(start)
 
-            queue = deque([start])
-            while queue:
-                node = queue.popleft()
-                if node in ids:
+        while queue:
+            node = queue.popleft()
+            if node in ids:
+                continue
+            ids.add(node)
+            node_huc = self._huc_of[node]
+            for up in self._upstream.get(node, ()):
+                if self._skip(up) or up in ids:
                     continue
-                ids.add(node)
-                node_huc = self._huc_of[node]
-                for up in self._upstream.get(node, ()):
-                    if self._skip(up):
-                        continue
-                    up_huc = self._huc_of[up]
-                    if up_huc in whole:
-                        continue  # already taken whole
-                    if up_huc == node_huc:
-                        queue.append(up)
-                    elif (self._main_outlet.get(up_huc) == up
-                          and up_huc in self._huc_upstream.get(node_huc,
-                                                               ())):
-                        take_hucs(up_huc, home)  # reached its main outlet
-                    else:
-                        queue.append(up)  # side crossing: walk it
+                up_huc = self._huc_of[up]
+                if up_huc in whole:
+                    continue  # its HUC12 is already in, whole
+                if up_huc == node_huc:
+                    queue.append(up)
+                elif (up_huc not in homes
+                      and self._main_outlet.get(up_huc) == up
+                      and up_huc in self._huc_upstream.get(node_huc, ())):
+                    take_hucs(up_huc)  # reached its main outlet
+                else:
+                    queue.append(up)  # side crossing: walk it
 
         return ids, sorted(whole)
+
+    def _huc_neighborhood(self, huc: str, steps: int) -> set[str]:
+        """HUC12s within ``steps`` WBD links of ``huc``, either direction."""
+        found = {huc}
+        frontier = {huc}
+        for _ in range(steps):
+            nxt: set[str] = set()
+            for h in frontier:
+                nxt |= self._huc_upstream.get(h, set())
+                if self._huc_to.get(h):
+                    nxt.add(self._huc_to[h])
+            frontier = nxt - found
+            found |= frontier
+        return found
 
     def _skip(self, catchment_id: str) -> bool:
         """True if a catchment drains through a ditch and is excluded."""
@@ -584,22 +650,29 @@ class WatershedFinder:
         use_parts = self._use_parts()
         info = self._parts()
 
-        by_huc: dict[str, list[str]] = defaultdict(list)
+        # Watershed members by HUC12 (all, for footprint context) and the
+        # HUC12s to check (walked ones, not those taken whole).
+        by_context: dict[str, list[str]] = defaultdict(list)
         for cid in ids:
-            huc = self._huc_of.get(cid)
-            if huc and huc not in whole:
-                by_huc[huc].append(cid)
-        part_by_huc: dict[str, list[str]] = defaultdict(list)
+            by_context[self._huc_of.get(cid)].append(cid)
+        part_by_context: dict[str, list[str]] = defaultdict(list)
         for pid in parts:
-            huc = info[pid]["huc12"]
-            if huc and huc not in whole:
-                part_by_huc[huc].append(pid)
+            part_by_context[info[pid]["huc12"]].append(pid)
+        walked = {h for h in set(by_context) | set(part_by_context)
+                  if h and h not in whole}
+        # Check walked HUC12s and their WBD neighbors (not taken whole): a
+        # canal can be assigned to a neighboring HUC12 yet lie inside the
+        # watershed.
+        check = set(walked)
+        for huc in walked:
+            check |= self._huc_neighborhood(huc, 1)
+        check -= whole
 
         sinks = ",".join("?" * len(SINK_STATUSES))
         added: list[str] = []
         added_parts: list[str] = []
 
-        for huc in sorted(set(by_huc) | set(part_by_huc)):
+        for huc in sorted(h for h in check if h):
             candidates = [r[0] for r in self.db.execute(
                 "SELECT catchment_id FROM catchments WHERE huc12 = ? "
                 f"AND COALESCE(routing_status, '') NOT IN ({sinks})",
@@ -615,10 +688,21 @@ class WatershedFinder:
             if not candidates and not part_candidates:
                 continue
 
-            members = self._shapes(by_huc.get(huc, []))
-            member_parts = self._part_shapes(part_by_huc.get(huc, []))
+            # Footprint from the watershed in this HUC12 and nearby HUC12s
+            # (within ``fill_context_steps`` WBD links), so a canal enclosed
+            # with help from neighboring HUC12s is still caught.
+            context = self._huc_neighborhood(huc,
+                                             self.config.fill_context_steps)
+            stored = (self._huc_outlines(sorted(context & whole))
+                      if self._has_outlines() else {})
+            members = self._shapes(
+                [c for h in context if h not in stored
+                 for c in by_context.get(h, ())])
+            member_parts = self._part_shapes(
+                [p for h in context for p in part_by_context.get(h, ())])
             outline = shapely.union_all(
-                list(members.geometry.values)
+                list(stored.values())
+                + list(members.geometry.values)
                 + list(member_parts.geometry.values))
             filled = shapely.union_all([
                 Polygon(poly.exterior)
@@ -716,10 +800,13 @@ class WatershedFinder:
             if isinstance(to, str) and to:
                 self._upstream[to].append(cid)
 
-        natural = (rows[~rows["behind_artificial"].astype(bool)]
-                   if self.config.exclude_artificial and extra else rows)
-        self._natural_members: dict[str, list[str]] = (
-            natural.groupby("huc12")["catchment_id"].apply(list).to_dict())
+        # Catchments taken when a HUC12 is taken whole.
+        excluded = (self.config.exclude_artificial and extra
+                    and not self.config.whole_huc12_includes_ditches)
+        members = (rows[~rows["behind_artificial"].astype(bool)]
+                   if excluded else rows)
+        self._whole_members: dict[str, list[str]] = (
+            members.groupby("huc12")["catchment_id"].apply(list).to_dict())
 
         if "wbd_tohuc" not in self._columns("huc12"):
             raise ValueError("The database has no wbd_tohuc field; rebuild "
@@ -728,9 +815,11 @@ class WatershedFinder:
                                  self.db)
         known = set(hucs["huc12"])
         self._huc_upstream: dict[str, set[str]] = defaultdict(set)
+        self._huc_to: dict[str, str] = {}
         for huc, to_huc in zip(hucs["huc12"], hucs["wbd_tohuc"]):
             if isinstance(to_huc, str) and to_huc in known:
                 self._huc_upstream[to_huc].add(huc)
+                self._huc_to[huc] = to_huc
 
         self._graph_loaded = True
 
@@ -806,6 +895,27 @@ class WatershedFinder:
             crs=self._crs(),
         )
 
+    def _has_outlines(self) -> bool:
+        """True if the database stores per-HUC12 outlines."""
+        if not hasattr(self, "_outlines_available"):
+            self._outlines_available = self._has_table("huc12_outline")
+            self._outline_cache: dict[str, Any] = {}
+        return self._outlines_available
+
+    def _huc_outlines(self, hucs: list[str]) -> dict[str, Any]:
+        """Stored HUC12 outlines (cached after first read)."""
+        if not hucs or not self._has_outlines():
+            return {}
+        missing = [h for h in hucs if h not in self._outline_cache]
+        for chunk in _chunks(missing):
+            for huc, wkb in self.db.execute(
+                "SELECT huc12, wkb FROM huc12_outline WHERE huc12 IN "
+                f"({','.join('?' * len(chunk))})", chunk,
+            ):
+                self._outline_cache[huc] = shapely.from_wkb(wkb)
+        return {h: self._outline_cache[h] for h in hucs
+                if h in self._outline_cache}
+
     def _columns(self, table: str) -> set[str]:
         """Returns a table's column names."""
         return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -844,7 +954,8 @@ def main() -> None:
     finder = WatershedFinder(WatershedConfig(
         db_dir,
         "domain.sqlite",
-        exclude_artificial=True,         # leave out ditch drainage
+        exclude_artificial=True,         # leave out ditch drainage (walk)
+        whole_huc12_includes_ditches=True,  # whole HUC12s: no canal holes
         use_ditch_parts=True,            # cracked ditch parts
         add_trace_contributors=True,     # catchments crossed by traces
         trace_contributors_exclude_ditches=True,  # skip whole-ditch ones
@@ -853,12 +964,12 @@ def main() -> None:
         fill_min_inside=1.0,             # completely within
     ))
 
-    flowline_id = "23002900056225"  # replace with a source_id from the map
+    flowline_id = "23002900056198"  # replace with a source_id from the map
     shed = finder.watershed(flowline_id)
     print(shed.summary())
 
     # One dissolved outline (dissolve=True) or one feature per catchment.
-    path = finder.write_geojson(shed, db_dir, "test.geojson", dissolve=False)
+    path = finder.write_geojson(shed, db_dir, "test.geojson", dissolve=True)
     print(f"Wrote {path}")
 
     finder.close()
