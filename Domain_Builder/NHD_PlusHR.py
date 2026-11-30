@@ -1493,7 +1493,7 @@ def main() -> None:
         ),
     )
 
-    # Watershed-polygon alternative (replaces NHD_Clip.py):
+    # Watershed-polygon alternative:
     #
     # config = NHDPlusHRConfig(
     #     output_dir=..., gpkg_name="nhdhr.gpkg", source_dir=...,

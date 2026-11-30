@@ -1,0 +1,868 @@
+r"""Get the upstream watershed of a flowline from the domain database.
+
+Standalone: needs only the SQLite database built by Build_Database.py and
+the packages geopandas, pandas, shapely (and pyproj through geopandas). It
+does not import the domain builder's utils module.
+
+Given a flowline (``source_id`` or ``segment_id`` from model_segments), the
+watershed is assembled in three steps:
+
+    1. HUC12 walk. Walk catchments upstream through ``to_catchment_id``.
+       When the walk reaches the main outlet catchment (largest upstream
+       area) of an upstream HUC12 that WBD ToHUC says flows into the
+       current HUC12, take that HUC12 whole, plus every HUC12 upstream of
+       it. Other crossings (minor catchments, or ones draining across the
+       side of a HUC12 where WBD and NHD disagree) are walked catchment by
+       catchment. If the selected catchment is its HUC12's main outlet, its
+       whole HUC12 is taken at once. Approximate where WBD boundaries and
+       catchment drainage disagree.
+
+       With ``exclude_artificial`` (default), catchments whose water reaches
+       the network through a ditch (``behind_artificial`` in the database)
+       are left out, and the walk does not continue upstream of them.
+
+    2. Trace contributors (``add_trace_contributors``). When the refactor
+       step reconnected a natural reach across canals, it recorded the
+       catchments (and cracked ditch parts) the trace passed through on the
+       receiving catchment. For receivers in the watershed, those are
+       added. Sinks are never added; with
+       ``trace_contributors_exclude_ditches`` neither are whole ditch
+       catchments (ditch parts always are).
+
+    3. Canal fill (``fill_canals``). For each HUC12 walked catchment by
+       catchment, the footprint is the outline of the watershed's
+       catchments and parts there, holes filled, buffered outward by
+       ``fill_buffer_m``. Any other non-sink catchment in that HUC12 with
+       at least ``fill_min_inside`` of its area inside the footprint
+       (1.0 = completely within) is added; with ditch parts in use, ditch
+       catchments are tested part by part. One pass, so the boundary
+       cannot creep outward. HUC12s taken whole are not checked.
+
+Ditch parts (``use_ditch_parts``): when the database has the ``ditch_parts``
+table (cracked ditch catchments, one row per polygon part), steps 2 and 3
+use parts instead of whole ditch catchments. Parts count in the area and
+appear in the GeoJSON with their parent's ID; a part is skipped if its
+parent is already in the watershed whole.
+
+A segment without its own catchment (a short connector inside another
+catchment) is resolved to the catchments of the segments directly upstream
+of it, or, for a headwater connector with nothing upstream, to the
+catchment it lies inside.
+
+Typical use:
+
+    finder = WatershedFinder(WatershedConfig(db_dir, "domain.sqlite"))
+    shed = finder.watershed("23002900012345")            # by source_id
+    shed = finder.watershed(812, id_field="segment_id")  # by segment_id
+    print(shed.summary())
+    finder.write_geojson(shed, out_dir, "watershed.geojson")  # WGS84 file
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def _configure_proj() -> None:
+    """Points PROJ at the conda environment's database, if present.
+
+    Conda installs on Windows often fail to find proj.db unless PROJ_LIB
+    and PROJ_DATA are set before pyproj loads. Does nothing if the conda
+    PROJ folder is not found, so other environments are unaffected.
+    """
+    for folder in (
+        Path(sys.prefix) / "Library" / "share" / "proj",  # conda, Windows
+        Path(sys.prefix) / "share" / "proj",              # conda, Unix
+    ):
+        if (folder / "proj.db").exists():
+            os.environ["PROJ_LIB"] = str(folder)
+            os.environ["PROJ_DATA"] = str(folder)
+            try:
+                import pyproj
+
+                pyproj.datadir.set_data_dir(str(folder))
+            except ImportError:
+                pass
+            return
+
+
+_configure_proj()
+
+import geopandas as gpd  # noqa: E402  (after PROJ setup)
+import pandas as pd  # noqa: E402
+import shapely  # noqa: E402
+from shapely.geometry import Polygon  # noqa: E402
+
+# routing_status values treated as sinks: never added to a watershed by the
+# trace-contributor or canal-fill steps.
+SINK_STATUSES = ("sink_retained", "routed_to_sink")
+
+
+# =============================================================================
+# Configuration and result
+# =============================================================================
+
+
+class WatershedConfig:
+    """Stores watershed-query settings.
+
+    Args:
+        db_dir: Folder containing the database.
+        db_name: SQLite database file name.
+        exclude_artificial: Leave out catchments that drain through a
+            ditch, and do not walk upstream of them.
+        use_ditch_parts: Use cracked ditch parts (``ditch_parts`` table) in
+            place of whole ditch catchments for trace contributors and the
+            canal fill. Ignored if the database has no parts.
+        add_trace_contributors: Add the catchments (and ditch parts)
+            recorded as passed through by reconnection traces ending at
+            receivers in the watershed, unless they are sinks.
+        trace_contributors_exclude_ditches: Skip trace contributors that are
+            whole ditch catchments. Ditch parts are always added.
+        fill_canals: Run the canal-fill geometry check. False skips it.
+        fill_buffer_m: Outward buffer applied to the footprint.
+        fill_min_inside: Share of a candidate's area that must lie within
+            the footprint for it to be added (1.0 = completely within).
+    """
+
+    def __init__(
+        self,
+        db_dir: str | Path,
+        db_name: str = "domain.sqlite",
+        exclude_artificial: bool = True,
+        use_ditch_parts: bool = True,
+        add_trace_contributors: bool = True,
+        trace_contributors_exclude_ditches: bool = True,
+        fill_canals: bool = True,
+        fill_buffer_m: float = 50.0,
+        fill_min_inside: float = 1.0,
+    ) -> None:
+        """Initializes and validates query settings."""
+        self.db_dir = Path(db_dir)
+        self.db_name = str(db_name)
+        if not self.db_path.exists():
+            raise FileNotFoundError(
+                f"Database not found: {self.db_path}. Run Build_Database.py."
+            )
+        self.exclude_artificial = bool(exclude_artificial)
+        self.use_ditch_parts = bool(use_ditch_parts)
+        self.add_trace_contributors = bool(add_trace_contributors)
+        self.trace_contributors_exclude_ditches = bool(
+            trace_contributors_exclude_ditches)
+        self.fill_canals = bool(fill_canals)
+        self.fill_buffer_m = float(fill_buffer_m)
+        self.fill_min_inside = float(fill_min_inside)
+        if not 0.0 < self.fill_min_inside <= 1.0:
+            raise ValueError("fill_min_inside must be in (0, 1].")
+
+    @property
+    def db_path(self) -> Path:
+        """Returns the database path."""
+        return self.db_dir / self.db_name
+
+
+@dataclass
+class Watershed:
+    """Result of a watershed query."""
+
+    flowline_id: str
+    start_catchment_ids: list[str]
+    catchment_ids: list[str]
+    area_km2: float
+    seconds: float
+    whole_huc12s: list[str] = field(default_factory=list)
+    excluded_artificial: bool = True
+    part_ids: list[str] = field(default_factory=list)
+    part_area_km2: float = 0.0
+    trace_contributor_ids: list[str] = field(default_factory=list)
+    trace_contributor_part_ids: list[str] = field(default_factory=list)
+    trace_contributor_area_km2: float = 0.0
+    filled_canal_ids: list[str] = field(default_factory=list)
+    filled_part_ids: list[str] = field(default_factory=list)
+    filled_canal_area_km2: float = 0.0
+
+    def summary(self) -> dict[str, Any]:
+        """Returns a short JSON-compatible summary."""
+        return {
+            "flowline_id": self.flowline_id,
+            "catchments": len(self.catchment_ids),
+            "area_km2": round(self.area_km2, 3),
+            "whole_huc12s": len(self.whole_huc12s),
+            "excluded_artificial": self.excluded_artificial,
+            "ditch_parts": len(self.part_ids),
+            "ditch_part_area_km2": round(self.part_area_km2, 3),
+            "trace_contributors": len(self.trace_contributor_ids),
+            "trace_contributor_parts": len(self.trace_contributor_part_ids),
+            "trace_contributor_area_km2": round(
+                self.trace_contributor_area_km2, 3),
+            "filled_canals": len(self.filled_canal_ids),
+            "filled_parts": len(self.filled_part_ids),
+            "filled_canal_area_km2": round(self.filled_canal_area_km2, 3),
+            "seconds": round(self.seconds, 4),
+        }
+
+
+# =============================================================================
+# Finder
+# =============================================================================
+
+
+class WatershedFinder:
+    """Answers upstream-watershed queries against the domain database.
+
+    Args:
+        config: Query settings.
+    """
+
+    def __init__(self, config: WatershedConfig) -> None:
+        """Opens the database. Lookup tables load on first use."""
+        self.config = config
+        self.db = sqlite3.connect(config.db_path, check_same_thread=False)
+        self._graph_loaded = False
+        self._lookups_loaded = False
+        self._parts_loaded = False
+
+    def close(self) -> None:
+        """Closes the database connection."""
+        self.db.close()
+
+    # ------------------------------------------------------------------
+    # Public queries
+    # ------------------------------------------------------------------
+
+    def watershed(
+        self,
+        flowline_id: str | int,
+        id_field: str = "source_id",
+    ) -> Watershed:
+        """Returns the watershed upstream of a flowline (inclusive).
+
+        Args:
+            flowline_id: The flowline's ``source_id`` or ``segment_id``.
+            id_field: ``source_id`` or ``segment_id``.
+        """
+        t0 = time.perf_counter()
+        self._load_graph()
+        starts = self.start_catchments(flowline_id, id_field)
+
+        # 1. HUC12 walk.
+        ids, whole = self._walk(starts)
+
+        # 2. Trace contributors (before the fill: they can expand the
+        #    boundary a canal must lie within).
+        parts: set[str] = set()
+        contributors: list[str] = []
+        contributor_parts: list[str] = []
+        if self.config.add_trace_contributors:
+            contributors, contributor_parts = self._add_trace_contributors(
+                ids, parts)
+
+        # 3. Canal fill.
+        filled: list[str] = []
+        filled_parts: list[str] = []
+        if self.config.fill_canals:
+            filled, filled_parts = self._fill_canals(ids, set(whole), parts)
+
+        # A part is redundant if its parent is in the watershed whole.
+        info = self._parts()
+        parts = {p for p in parts if info[p]["parent"] not in ids}
+        contributor_parts = [p for p in contributor_parts if p in parts]
+        filled_parts = [p for p in filled_parts if p in parts]
+
+        return Watershed(
+            flowline_id=str(flowline_id),
+            start_catchment_ids=starts,
+            catchment_ids=sorted(ids),
+            area_km2=self._area(ids) + self._part_area(parts),
+            seconds=time.perf_counter() - t0,
+            whole_huc12s=sorted(whole),
+            excluded_artificial=self.config.exclude_artificial,
+            part_ids=sorted(parts),
+            part_area_km2=self._part_area(parts),
+            trace_contributor_ids=sorted(contributors),
+            trace_contributor_part_ids=sorted(contributor_parts),
+            trace_contributor_area_km2=(
+                self._area(set(contributors))
+                + self._part_area(set(contributor_parts))),
+            filled_canal_ids=sorted(filled),
+            filled_part_ids=sorted(filled_parts),
+            filled_canal_area_km2=(
+                self._area(set(filled)) + self._part_area(set(filled_parts))),
+        )
+
+    def start_catchments(
+        self,
+        flowline_id: str | int,
+        id_field: str = "source_id",
+    ) -> list[str]:
+        """Returns the catchment(s) a flowline routes from.
+
+        A segment's own catchment; for a segment without one, the catchments
+        of the nearest upstream segments that have one; for a headwater
+        connector, the catchment it lies inside.
+        """
+        if id_field not in ("source_id", "segment_id"):
+            raise ValueError("id_field must be 'source_id' or 'segment_id'.")
+
+        value = (str(flowline_id) if id_field == "source_id"
+                 else int(flowline_id))
+        row = self.db.execute(
+            f"SELECT segment_id, catchment_id FROM segments "
+            f"WHERE {id_field} = ?", (value,)
+        ).fetchone()
+
+        if row is None:
+            # Not a segment (for example a removed ditch): use the catchment
+            # of that flowline directly.
+            hit = self.db.execute(
+                "SELECT catchment_id FROM catchments WHERE source_id = ?",
+                (str(flowline_id),),
+            ).fetchone()
+            if hit is None:
+                raise KeyError(f"No segment or catchment for {flowline_id}.")
+            return [hit[0]]
+
+        segment_id, catchment_id = row
+        if catchment_id:
+            return [catchment_id]
+
+        container = self.db.execute(
+            "SELECT container_catchment_id FROM segments WHERE segment_id = ?",
+            (segment_id,),
+        ).fetchone()
+        container = container[0] if container else None
+
+        starts: list[str] = []
+        frontier = [segment_id]
+        seen = {segment_id}
+        while frontier:
+            current = frontier.pop()
+            for seg, cid in self.db.execute(
+                "SELECT segment_id, catchment_id FROM segments "
+                "WHERE to_segment_id = ?", (current,)
+            ):
+                if seg in seen:
+                    continue
+                seen.add(seg)
+                if cid:
+                    starts.append(cid)
+                else:
+                    frontier.append(seg)
+        if not starts:
+            if container:
+                return [container]
+            raise KeyError(f"No catchment for {flowline_id}.")
+        return starts
+
+    def watershed_catchments(self, shed: Watershed) -> gpd.GeoDataFrame:
+        """Returns the watershed's polygons: catchments plus ditch parts.
+
+        Parts have ``catchment_id`` set to their part ID, ``is_part`` = 1,
+        and ``parent_catchment_id``.
+        """
+        catchments = self._shapes(shed.catchment_ids)
+        catchments["is_part"] = 0
+        catchments["parent_catchment_id"] = None
+        if not shed.part_ids:
+            return catchments
+        info = self._parts()
+        parts = self._part_shapes(shed.part_ids).rename(
+            columns={"part_id": "catchment_id"})
+        parts["is_part"] = 1
+        parts["parent_catchment_id"] = [info[p]["parent"]
+                                        for p in parts["catchment_id"]]
+        return gpd.GeoDataFrame(
+            pd.concat([catchments, parts], ignore_index=True),
+            geometry="geometry", crs=catchments.crs,
+        )
+
+    def watershed_polygon(self, shed: Watershed) -> gpd.GeoDataFrame:
+        """Returns the dissolved watershed outline."""
+        shapes = self.watershed_catchments(shed)
+        return gpd.GeoDataFrame(
+            [{"flowline_id": shed.flowline_id,
+              "catchments": len(shed.catchment_ids),
+              "area_km2": shed.area_km2,
+              "ditch_parts": len(shed.part_ids),
+              "trace_contributors": len(shed.trace_contributor_ids),
+              "trace_contributor_parts": len(shed.trace_contributor_part_ids),
+              "trace_contributor_area_km2": shed.trace_contributor_area_km2,
+              "filled_canals": len(shed.filled_canal_ids),
+              "filled_parts": len(shed.filled_part_ids),
+              "filled_canal_area_km2": shed.filled_canal_area_km2}],
+            geometry=[shapes.geometry.union_all()], crs=shapes.crs,
+        )
+
+    def write_geojson(
+        self,
+        shed: Watershed,
+        folder: str | Path,
+        file_name: str,
+        dissolve: bool = True,
+        fields: tuple[str, ...] = ("huc12", "routing_status",
+                                   "upstream_area_km2"),
+    ) -> Path:
+        """Writes the watershed to a GeoJSON file in WGS84 (EPSG:4326).
+
+        Args:
+            shed: Result of :meth:`watershed`.
+            folder: Output folder (created if missing).
+            file_name: Output file name, for example ``"watershed.geojson"``.
+            dissolve: One outline feature (True) or one feature per
+                catchment (False). Per-catchment output flags trace
+                contributors (``trace_contributor`` = 1) and canal fills
+                (``filled_canal`` = 1); ditch parts have ``is_part`` = 1
+                and ``parent_catchment_id``.
+            fields: Database fields added to each feature when ``dissolve``
+                is False (ditch parts take their parent's values).
+
+        Returns:
+            Path of the written file.
+        """
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / file_name
+
+        if dissolve:
+            features = self.watershed_polygon(shed)
+        else:
+            features = self.watershed_catchments(shed)
+            if fields:
+                table = self._catchment_rows(shed.catchment_ids)
+                if shed.part_ids:
+                    info = self._parts()
+                    parents = self._catchment_rows(
+                        sorted({info[p]["parent"] for p in shed.part_ids})
+                    ).set_index("catchment_id")
+                    part_rows = parents.loc[
+                        [info[p]["parent"] for p in shed.part_ids]
+                    ].reset_index(drop=True)
+                    part_rows["catchment_id"] = shed.part_ids
+                    table = pd.concat([table, part_rows], ignore_index=True)
+                keep = ["catchment_id"] + [f for f in fields
+                                           if f in table.columns]
+                features = features.merge(table[keep], on="catchment_id",
+                                          how="left")
+            features["trace_contributor"] = features["catchment_id"].isin(
+                set(shed.trace_contributor_ids)
+                | set(shed.trace_contributor_part_ids)).astype(int)
+            features["filled_canal"] = features["catchment_id"].isin(
+                set(shed.filled_canal_ids)
+                | set(shed.filled_part_ids)).astype(int)
+            features["flowline_id"] = shed.flowline_id
+
+        features.to_crs("EPSG:4326").to_file(path, driver="GeoJSON")
+        return path
+
+    def attributes(self, shed: Watershed) -> pd.DataFrame:
+        """Returns the database rows for the watershed's catchments."""
+        return self._catchment_rows(shed.catchment_ids)
+
+    # ------------------------------------------------------------------
+    # Step 1: HUC12 walk
+    # ------------------------------------------------------------------
+
+    def _walk(self, starts: list[str]) -> tuple[set[str], list[str]]:
+        """Approximate upstream set that trusts HUC12 boundaries."""
+        ids: set[str] = set()
+        whole: set[str] = set()
+
+        def take_hucs(first: str, home: str | None) -> None:
+            stack = [first]
+            while stack:
+                huc = stack.pop()
+                # Never take the starting HUC12 whole through the graph (a
+                # WBD link looping back); it is walked catchment by
+                # catchment instead.
+                if huc in whole or huc == home:
+                    continue
+                whole.add(huc)
+                ids.update(self._natural_members.get(huc, ()))
+                stack.extend(self._huc_upstream.get(huc, ()))
+
+        for start in starts:
+            home = self._huc_of[start]
+            if self._main_outlet.get(home) == start:
+                take_hucs(home, None)  # selected catchment is the outlet
+                ids.add(start)
+                continue
+
+            queue = deque([start])
+            while queue:
+                node = queue.popleft()
+                if node in ids:
+                    continue
+                ids.add(node)
+                node_huc = self._huc_of[node]
+                for up in self._upstream.get(node, ()):
+                    if self._skip(up):
+                        continue
+                    up_huc = self._huc_of[up]
+                    if up_huc in whole:
+                        continue  # already taken whole
+                    if up_huc == node_huc:
+                        queue.append(up)
+                    elif (self._main_outlet.get(up_huc) == up
+                          and up_huc in self._huc_upstream.get(node_huc,
+                                                               ())):
+                        take_hucs(up_huc, home)  # reached its main outlet
+                    else:
+                        queue.append(up)  # side crossing: walk it
+
+        return ids, sorted(whole)
+
+    def _skip(self, catchment_id: str) -> bool:
+        """True if a catchment drains through a ditch and is excluded."""
+        return self.config.exclude_artificial and self._behind.get(
+            catchment_id, False)
+
+    # ------------------------------------------------------------------
+    # Step 2: trace contributors
+    # ------------------------------------------------------------------
+
+    def _add_trace_contributors(
+        self,
+        ids: set[str],
+        parts: set[str],
+    ) -> tuple[list[str], list[str]]:
+        """Adds trace contributors of receivers in the watershed.
+
+        ``ids`` and ``parts`` are updated in place.
+
+        Returns:
+            Catchment IDs added and part IDs added.
+        """
+        self._load_lookups()
+        part_receivers = self._part_receivers if self._use_parts() else {}
+        info = self._parts()
+
+        added: list[str] = []
+        added_parts: list[str] = []
+        for receiver in sorted(ids):
+            for cid in self._receivers.get(receiver, ()):
+                if cid in ids or cid in self._sink_ids:
+                    continue
+                if (self.config.trace_contributors_exclude_ditches
+                        and cid in self._ditch_ids):
+                    continue
+                ids.add(cid)
+                added.append(cid)
+            for pid in part_receivers.get(receiver, ()):
+                part = info.get(pid)
+                if (part is None or pid in parts
+                        or part["status"] in SINK_STATUSES):
+                    continue
+                parts.add(pid)
+                added_parts.append(pid)
+        return added, added_parts
+
+    # ------------------------------------------------------------------
+    # Step 3: canal fill
+    # ------------------------------------------------------------------
+
+    def _fill_canals(
+        self,
+        ids: set[str],
+        whole: set[str],
+        parts: set[str],
+    ) -> tuple[list[str], list[str]]:
+        """Adds catchments (or ditch parts) within the buffered footprint.
+
+        ``ids`` and ``parts`` are updated in place.
+
+        Returns:
+            Catchment IDs added and part IDs added.
+        """
+        use_parts = self._use_parts()
+        info = self._parts()
+
+        by_huc: dict[str, list[str]] = defaultdict(list)
+        for cid in ids:
+            huc = self._huc_of.get(cid)
+            if huc and huc not in whole:
+                by_huc[huc].append(cid)
+        part_by_huc: dict[str, list[str]] = defaultdict(list)
+        for pid in parts:
+            huc = info[pid]["huc12"]
+            if huc and huc not in whole:
+                part_by_huc[huc].append(pid)
+
+        sinks = ",".join("?" * len(SINK_STATUSES))
+        added: list[str] = []
+        added_parts: list[str] = []
+
+        for huc in sorted(set(by_huc) | set(part_by_huc)):
+            candidates = [r[0] for r in self.db.execute(
+                "SELECT catchment_id FROM catchments WHERE huc12 = ? "
+                f"AND COALESCE(routing_status, '') NOT IN ({sinks})",
+                [huc, *SINK_STATUSES],
+            ) if r[0] not in ids]
+            part_candidates: list[str] = []
+            if use_parts:
+                cracked = self._parts_by_parent
+                part_candidates = [pid for c in candidates
+                                   for pid in cracked.get(c, ())
+                                   if pid not in parts]
+                candidates = [c for c in candidates if c not in cracked]
+            if not candidates and not part_candidates:
+                continue
+
+            members = self._shapes(by_huc.get(huc, []))
+            member_parts = self._part_shapes(part_by_huc.get(huc, []))
+            outline = shapely.union_all(
+                list(members.geometry.values)
+                + list(member_parts.geometry.values))
+            filled = shapely.union_all([
+                Polygon(poly.exterior)
+                for poly in getattr(outline, "geoms", [outline])])
+            footprint = filled.buffer(self.config.fill_buffer_m)
+            shapely.prepare(footprint)
+
+            for shapes, key, target in (
+                (self._shapes(candidates), "catchment_id", added),
+                (self._part_shapes(part_candidates), "part_id", added_parts),
+            ):
+                if shapes.empty:
+                    continue
+                shapes = shapes[shapely.intersects(footprint,
+                                                   shapes.geometry.values)]
+                if shapes.empty:
+                    continue
+                if self.config.fill_min_inside >= 1.0:
+                    keep = shapely.covers(footprint, shapes.geometry.values)
+                else:
+                    inside = shapely.area(shapely.intersection(
+                        footprint, shapes.geometry.values))
+                    keep = (inside / shapes.geometry.area.to_numpy()
+                            >= self.config.fill_min_inside)
+                target.extend(shapes.loc[keep, key])
+
+        ids.update(added)
+        parts.update(added_parts)
+        return added, added_parts
+
+    # ------------------------------------------------------------------
+    # Ditch parts
+    # ------------------------------------------------------------------
+
+    def _use_parts(self) -> bool:
+        """True when parts are enabled and the database has them."""
+        return self.config.use_ditch_parts and bool(self._parts())
+
+    def _parts(self) -> dict[str, dict[str, Any]]:
+        """part_id -> parent, huc12, status, area (loaded once)."""
+        if self._parts_loaded:
+            return self._part_info
+        self._part_info: dict[str, dict[str, Any]] = {}
+        self._parts_by_parent: dict[str, list[str]] = defaultdict(list)
+        if self._has_table("ditch_parts"):
+            for pid, parent, huc, status, area in self.db.execute(
+                "SELECT part_id, parent_catchment_id, huc12, routing_status, "
+                "part_area_km2 FROM ditch_parts"
+            ):
+                self._part_info[pid] = {"parent": parent, "huc12": huc,
+                                        "status": status, "area": area}
+                self._parts_by_parent[parent].append(pid)
+        self._parts_loaded = True
+        return self._part_info
+
+    def _part_area(self, part_ids: set[str]) -> float:
+        """Sums ditch-part area."""
+        info = self._parts()
+        return float(sum(info[p]["area"] for p in part_ids if p in info))
+
+    # ------------------------------------------------------------------
+    # Database reads
+    # ------------------------------------------------------------------
+
+    def _load_graph(self) -> None:
+        """Loads routing and HUC12 structures into memory (once)."""
+        if self._graph_loaded:
+            return
+
+        columns = self._columns("catchments")
+        if self.config.exclude_artificial and "behind_artificial" not in columns:
+            raise ValueError(
+                "The database has no behind_artificial field; rebuild it "
+                "with the current Build_Database.py."
+            )
+        extra = ", behind_artificial" if "behind_artificial" in columns else ""
+        rows = pd.read_sql_query(
+            "SELECT catchment_id, to_catchment_id, huc12, is_huc12_outlet, "
+            f"upstream_area_km2, area_km2{extra} FROM catchments",
+            self.db,
+        )
+
+        outlets = rows[rows["is_huc12_outlet"].astype(bool)]
+        self._main_outlet = (outlets.sort_values("upstream_area_km2")
+                             .groupby("huc12")["catchment_id"].last()
+                             .to_dict())
+        self._huc_of = dict(zip(rows["catchment_id"], rows["huc12"]))
+        self._area_of = dict(zip(rows["catchment_id"], rows["area_km2"]))
+        self._behind = (dict(zip(rows["catchment_id"],
+                                 rows["behind_artificial"].astype(bool)))
+                        if extra else {})
+
+        self._upstream: dict[str, list[str]] = defaultdict(list)
+        for cid, to in zip(rows["catchment_id"], rows["to_catchment_id"]):
+            if isinstance(to, str) and to:
+                self._upstream[to].append(cid)
+
+        natural = (rows[~rows["behind_artificial"].astype(bool)]
+                   if self.config.exclude_artificial and extra else rows)
+        self._natural_members: dict[str, list[str]] = (
+            natural.groupby("huc12")["catchment_id"].apply(list).to_dict())
+
+        if "wbd_tohuc" not in self._columns("huc12"):
+            raise ValueError("The database has no wbd_tohuc field; rebuild "
+                             "it with the current Build_Database.py.")
+        hucs = pd.read_sql_query("SELECT huc12, wbd_tohuc FROM huc12",
+                                 self.db)
+        known = set(hucs["huc12"])
+        self._huc_upstream: dict[str, set[str]] = defaultdict(set)
+        for huc, to_huc in zip(hucs["huc12"], hucs["wbd_tohuc"]):
+            if isinstance(to_huc, str) and to_huc in known:
+                self._huc_upstream[to_huc].add(huc)
+
+        self._graph_loaded = True
+
+    def _load_lookups(self) -> None:
+        """Loads trace-contributor, sink, and ditch lookups (once)."""
+        if self._lookups_loaded:
+            return
+        columns = self._columns("catchments")
+        sinks = ",".join("?" * len(SINK_STATUSES))
+        self._sink_ids = {r[0] for r in self.db.execute(
+            "SELECT catchment_id FROM catchments "
+            f"WHERE routing_status IN ({sinks})", SINK_STATUSES)}
+        self._ditch_ids = ({r[0] for r in self.db.execute(
+            "SELECT catchment_id FROM catchments "
+            "WHERE network_role = 'removed_artificial'")}
+            if "network_role" in columns else set())
+
+        def lists(column: str) -> dict[str, list[str]]:
+            if column not in columns:
+                return {}
+            return {cid: [x for x in text.split(",") if x]
+                    for cid, text in self.db.execute(
+                        f"SELECT catchment_id, {column} FROM catchments "
+                        f"WHERE {column} IS NOT NULL AND {column} != ''")}
+
+        self._receivers = lists("trace_contributor_ids")
+        self._part_receivers = lists("trace_contributor_part_ids")
+        if "trace_contributor_ids" not in columns:
+            print("WARNING: the database has no trace_contributor_ids; "
+                  "rebuild it from a refactor run that records them. "
+                  "Trace contributors are skipped.")
+        self._lookups_loaded = True
+
+    def _area(self, ids: set[str]) -> float:
+        """Sums catchment area for a set of IDs."""
+        return float(sum(self._area_of.get(i, 0.0) for i in ids))
+
+    def _catchment_rows(self, ids: list[str]) -> pd.DataFrame:
+        """Reads full catchment rows for IDs (chunked IN queries)."""
+        frames = [pd.read_sql_query(
+            f"SELECT * FROM catchments WHERE catchment_id IN "
+            f"({','.join('?' * len(chunk))})", self.db, params=chunk)
+            for chunk in _chunks(ids)]
+        return (pd.concat(frames, ignore_index=True) if frames
+                else pd.DataFrame(columns=["catchment_id"]))
+
+    def _shapes(self, ids: list[str]) -> gpd.GeoDataFrame:
+        """Reads catchment polygons for IDs."""
+        if not self._has_table("catchment_geometry"):
+            raise ValueError("The database has no catchment_geometry table; "
+                             "rebuild it with include_geometry=True.")
+        return self._read_geometry("catchment_geometry", "catchment_id", ids)
+
+    def _part_shapes(self, part_ids: list[str]) -> gpd.GeoDataFrame:
+        """Reads ditch-part polygons for IDs."""
+        return self._read_geometry("ditch_part_geometry", "part_id", part_ids)
+
+    def _read_geometry(
+        self,
+        table: str,
+        key: str,
+        ids: list[str],
+    ) -> gpd.GeoDataFrame:
+        """Reads WKB geometry rows for IDs into a GeoDataFrame."""
+        frames = [pd.read_sql_query(
+            f"SELECT {key}, wkb FROM {table} WHERE {key} IN "
+            f"({','.join('?' * len(chunk))})", self.db, params=chunk)
+            for chunk in _chunks(ids)]
+        rows = (pd.concat(frames, ignore_index=True) if frames
+                else pd.DataFrame({key: [], "wkb": []}))
+        return gpd.GeoDataFrame(
+            rows[[key]], geometry=gpd.GeoSeries.from_wkb(rows["wkb"]),
+            crs=self._crs(),
+        )
+
+    def _columns(self, table: str) -> set[str]:
+        """Returns a table's column names."""
+        return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+
+    def _has_table(self, name: str) -> bool:
+        """Returns True if the database has a table."""
+        return self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone() is not None
+
+    def _crs(self) -> str:
+        """Returns the geometry CRS recorded in the database metadata."""
+        row = self.db.execute(
+            "SELECT value FROM metadata WHERE key = 'crs'").fetchone()
+        return json.loads(row[0]) if row else "EPSG:5070"
+
+
+def _chunks(ids: list[str], size: int = 900):
+    """Yields ID chunks under SQLite's query-parameter limit."""
+    for start in range(0, len(ids), size):
+        yield ids[start:start + size]
+
+
+# =============================================================================
+# Standalone runner
+# =============================================================================
+
+
+def main() -> None:
+    """Example: watershed above a flowline, written as GeoJSON."""
+    db_dir = Path(
+        r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
+        r"\PRMS_Gallatin\MIHMS_routing\database"
+    )
+    finder = WatershedFinder(WatershedConfig(
+        db_dir,
+        "domain.sqlite",
+        exclude_artificial=True,         # leave out ditch drainage
+        use_ditch_parts=True,            # cracked ditch parts
+        add_trace_contributors=True,     # catchments crossed by traces
+        trace_contributors_exclude_ditches=True,  # skip whole-ditch ones
+        fill_canals=True,                # canal-fill geometry check
+        fill_buffer_m=50.0,              # outward buffer on the footprint
+        fill_min_inside=1.0,             # completely within
+    ))
+
+    flowline_id = "23002900056225"  # replace with a source_id from the map
+    shed = finder.watershed(flowline_id)
+    print(shed.summary())
+
+    # One dissolved outline (dissolve=True) or one feature per catchment.
+    path = finder.write_geojson(shed, db_dir, "test.geojson", dissolve=False)
+    print(f"Wrote {path}")
+
+    finder.close()
+
+
+if __name__ == "__main__":
+    main()
