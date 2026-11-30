@@ -31,13 +31,53 @@ HRU drains to) and an ``hru_routing`` method:
                             NHD path through removed divergence reaches to the
                             first natural flowline (where the braid rejoins)
     preserved_canal_fed     removed canal-fed reach; same rule
-    pending_ditch           canal/ditch/pipeline catchment: routing cleared
-                            for the orphan step to rebuild from terrain
-    pending_via_ditch       divergence/canal-fed path runs into a ditch
-                            before reaching a natural flowline
-    pending_no_downstream   path ends without reaching a natural flowline
+    preserved_ditch         (``preserve_ditch_routing=True``)
+                            canal/ditch/pipeline catchment; follows the
+                            ditch's original NHD path (through any removed
+                            reaches) to the first natural flowline
+    preserved_via_ditch     divergence/canal-fed catchment whose path runs
+                            through a ditch; same rule
+    traced_no_downstream    the path ended without reaching a natural
+                            flowline (ditch ending in a field, dead-end
+                            divergence, path leaving the domain), so a D8
+                            flow trace from the end of the path's last
+                            flowline found the receiver
+    pending_no_downstream   no path and no trace result
+    pending_ditch           canal/ditch/pipeline catchment, routing cleared
+                            (``preserve_ditch_routing=False``)
+    pending_via_ditch       path runs into a ditch
+                            (``preserve_ditch_routing=False``)
     pending_sink            NHDPlus sink catchment
+
+Preserved and traced catchments also get ``hru_next_source_id``: the next
+flowline on their original NHD path that owns a catchment (or the receiver
+when none lies between). Reroute.py uses it for ``to_catchment_id``, so
+catchment routing steps down a ditch or braid one catchment at a time
+instead of jumping to the receiver at its end.
     pending_missing_flowline  no matching prepared flowline
+
+Trace contributors (``record_trace_contributors``, default on): a repair
+path (DEM trace, extension, passthrough) often runs through catchments that
+belong to neither the repaired reach nor its receiver, such as the canal
+strips it cuts across. Those catchments are recorded on the receiver's
+catchment as ``trace_contributor_ids`` (comma-separated, merged when several
+repairs end at the same receiver), with ``n_trace_contributors``. With
+``crack_ditches``, ditches are recorded by part instead, in
+``trace_contributor_part_ids`` (with ``n_trace_contributor_parts``). A
+watershed that includes the receiver also includes the repaired reach, so
+get_watershed.py can add these to close gaps along the trace (slightly
+overestimating). Path length inside a catchment must exceed
+``trace_contributor_min_m``, so edge grazes are skipped.
+
+Cracked ditches (``crack_ditches``, default on): many ditch catchments are
+multipart polygons strung along a canal for kilometers. A new layer,
+``cracked_ditches``, holds one row per polygon part of every ditch
+catchment (single-part ditches get one part), with ID
+``<catchment_id>_NN`` numbered by part area, largest first. Parts are
+geometry only: all routing stays on the parent catchment. Trace
+contributors then record the specific ditch parts a trace crosses
+(``trace_contributor_part_ids``) instead of whole ditch catchments, so a
+watershed picks up only the pieces the trace actually passes through.
 
 Reconnection candidates carry a ``reconnect_reason``: ``captured`` (drained
 into a removed feature), ``mapped_sink`` (ends at a mapped sink), or
@@ -78,11 +118,14 @@ retained canals, labeled by ``class_reason``):
     removed_flowlines     canals, pipelines, divergences, side channels
     natural_repairs       reconnection geometry (trace, extension, passthrough)
     natural_catchments    every prepared catchment with its network role
+    natural_catchment_traces
+                          D8 traces that routed no-downstream catchments
+    cracked_ditches       one row per polygon part of each ditch catchment
 
 QA outputs in ``domain_qa/natural_network``:
 
-    natural_network_qa.json, natural_repairs.csv, natural_network_map.png,
-    and natural_network_config.toml.
+    natural_network_qa.json, natural_repairs.csv, and
+    natural_network_config.toml. Maps are drawn by Plotting.py.
 
 Reroute.py should read ``natural_flowlines`` and ``natural_catchments``.
 """
@@ -90,6 +133,7 @@ Reroute.py should read ``natural_flowlines`` and ``natural_catchments``.
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -186,6 +230,22 @@ class NaturalNetworkConfig:
             braided spring creek fed by Gallatin River divergences. Unnamed
             braids are removed. Kept branches are listed in the QA report;
             use ``force_artificial_ids`` to remove any that are braids.
+        preserve_ditch_routing: Keep ditch routing for catchments of removed
+            ditches, and of divergence/canal-fed reaches whose path runs
+            through a ditch: follow the original NHD path through removed
+            reaches to the first natural flowline. When False (default),
+            those catchments are left pending for Route_Orphans.py.
+        trace_no_downstream: When a catchment's path ends without reaching a
+            natural flowline, trace D8 from the end of the path's last
+            flowline to a natural flowline. Needs the flow-direction raster.
+        crack_ditches: Write ``cracked_ditches`` (one row per polygon part
+            of each ditch catchment, ID ``<catchment_id>_NN``) and record
+            trace contributors by ditch part. Routing is unchanged.
+        record_trace_contributors: Record the catchments each accepted
+            repair path passes through on the receiver's catchment
+            (``trace_contributor_ids``).
+        trace_contributor_min_m: Minimum path length inside a catchment for
+            it to count as passed through.
         connect_mapped_sinks: Also try to reconnect natural reaches that end
             at a mapped NHDPlus sink. Reaches that cannot be connected stay
             sinks (``network_status = mapped_sink``).
@@ -223,6 +283,11 @@ class NaturalNetworkConfig:
         remove_canal_fed: bool = True,
         keep_named_distributaries: bool = True,
         connect_mapped_sinks: bool = True,
+        preserve_ditch_routing: bool = False,
+        trace_no_downstream: bool = True,
+        crack_ditches: bool = True,
+        record_trace_contributors: bool = True,
+        trace_contributor_min_m: float = 10.0,
         methods: tuple[str, ...] = ("passthrough", "dem_trace", "extension"),
         passthrough_max_m: float = 150.0,
         dem_max_trace_m: float = 10000.0,
@@ -279,6 +344,11 @@ class NaturalNetworkConfig:
         self.remove_canal_fed = bool(remove_canal_fed)
         self.keep_named_distributaries = bool(keep_named_distributaries)
         self.connect_mapped_sinks = bool(connect_mapped_sinks)
+        self.preserve_ditch_routing = bool(preserve_ditch_routing)
+        self.trace_no_downstream = bool(trace_no_downstream)
+        self.crack_ditches = bool(crack_ditches)
+        self.record_trace_contributors = bool(record_trace_contributors)
+        self.trace_contributor_min_m = float(trace_contributor_min_m)
 
         self.methods = tuple(str(m).lower() for m in methods)
         invalid = set(self.methods) - set(VALID_METHODS)
@@ -350,6 +420,11 @@ class NaturalNetworkConfig:
             "remove_canal_fed": self.remove_canal_fed,
             "keep_named_distributaries": self.keep_named_distributaries,
             "connect_mapped_sinks": self.connect_mapped_sinks,
+            "preserve_ditch_routing": self.preserve_ditch_routing,
+            "trace_no_downstream": self.trace_no_downstream,
+            "crack_ditches": self.crack_ditches,
+            "record_trace_contributors": self.record_trace_contributors,
+            "trace_contributor_min_m": self.trace_contributor_min_m,
             "methods": list(self.methods),
             "passthrough_max_m": self.passthrough_max_m,
             "dem_max_trace_m": self.dem_max_trace_m,
@@ -559,6 +634,8 @@ class NaturalNetworkBuilder:
 
         graph = self._natural_graph()
         self._reconnect(graph)
+        self.ditch_parts = self._crack_ditches()
+        self._record_trace_contributors()
 
         outlet = self._select_outlet(graph)
         self._finalize(graph, outlet)
@@ -837,6 +914,118 @@ class NaturalNetworkBuilder:
             if isinstance(t, str)
         )
         return graph
+
+    def _ditch_catchment_ids(self) -> set[str]:
+        """Returns catchments of removed ditch flowlines (not NHD sinks)."""
+        f = self.flowlines
+        c = self.catchments
+        ditch = c["source_id"].map(f["flow_class"]) == "artificial"
+        if "source_fc" in c.columns:
+            ditch &= c["source_fc"] != "sink"
+        return set(c.loc[ditch, "catchment_id"].astype(str))
+
+    def _crack_ditches(self) -> gpd.GeoDataFrame:
+        """Splits every ditch catchment into its polygon parts.
+
+        Parts are numbered by area, largest first, so IDs are repeatable:
+        ``<catchment_id>_01``, ``_02``, ... (wider numbers past 99 parts).
+        Single-part ditches get one part. Geometry only; routing attributes
+        are copied from the parent when the layer is written.
+        """
+        columns = ["part_id", "parent_catchment_id", "part_index",
+                   "n_parts", "part_area_km2", "geometry"]
+        if not self.config.crack_ditches:
+            return gpd.GeoDataFrame(columns=columns, geometry="geometry",
+                                    crs=self.config.work_crs)
+
+        ditches = self._ditch_catchment_ids()
+        c = self.catchments
+        rows = []
+        for cid, geometry in zip(c["catchment_id"].astype(str), c.geometry):
+            if cid not in ditches or geometry is None or geometry.is_empty:
+                continue
+            parts = [g for g in getattr(geometry, "geoms", [geometry])
+                     if g.area > 0]
+            parts.sort(key=lambda g: g.area, reverse=True)
+            width = max(2, len(str(len(parts))))
+            for k, part in enumerate(parts, start=1):
+                rows.append({
+                    "part_id": f"{cid}_{k:0{width}d}",
+                    "parent_catchment_id": cid,
+                    "part_index": k,
+                    "n_parts": len(parts),
+                    "part_area_km2": part.area / 1e6,
+                    "geometry": part,
+                })
+
+        return gpd.GeoDataFrame(rows, columns=columns, geometry="geometry",
+                                crs=self.config.work_crs)
+
+    def _record_trace_contributors(self) -> None:
+        """Finds the catchments (and ditch parts) each repair path crosses.
+
+        Adds ``passed_catchment_ids`` and ``passed_part_ids`` to each
+        accepted repair record, and builds ``self.trace_contributors`` and
+        ``self.trace_contributor_parts``: receiver source_id -> set of IDs.
+        With ``crack_ditches``, ditch catchments are tested part by part and
+        recorded by part ID; other catchments are recorded whole. The
+        repaired reach's own catchment and the receiver's catchment are
+        excluded, and a feature counts only if the path runs at least
+        ``trace_contributor_min_m`` inside it.
+        """
+        self.trace_contributors: dict[str, set[str]] = defaultdict(set)
+        self.trace_contributor_parts: dict[str, set[str]] = defaultdict(set)
+        for record in self.repairs:
+            record["passed_catchment_ids"] = ""
+            record["passed_part_ids"] = ""
+
+        if not self.config.record_trace_contributors or not self.repairs:
+            return
+
+        catchments = self.catchments
+        catchment_ids = catchments["catchment_id"].astype(str).to_numpy()
+        owner = dict(zip(catchments["source_id"].astype(str), catchment_ids))
+
+        # Features to test: whole catchments, with ditches replaced by
+        # their parts when cracked.
+        cracked = self.ditch_parts
+        cracked_parents = set(cracked["parent_catchment_id"])
+        whole = ~pd.Series(catchment_ids).isin(cracked_parents).to_numpy()
+        geometries = list(catchments.geometry.values[whole])
+        feature_ids = list(catchment_ids[whole])
+        parents = list(catchment_ids[whole])
+        is_part = [False] * len(feature_ids)
+        geometries += list(cracked.geometry.values)
+        feature_ids += list(cracked["part_id"])
+        parents += list(cracked["parent_catchment_id"])
+        is_part += [True] * len(cracked)
+
+        tree = shapely.STRtree(geometries)
+        minimum = self.config.trace_contributor_min_m
+
+        for record in self.repairs:
+            receiver = record.get("receiver_source_id")
+            path = record.get("geometry")
+            if receiver is None or path is None or path.is_empty:
+                continue
+
+            skip = {owner.get(record["source_id"]), owner.get(receiver)}
+            passed, passed_parts = [], []
+            for index in tree.query(path, predicate="intersects"):
+                if parents[index] in skip:
+                    continue
+                inside = shapely.intersection(path, geometries[index]).length
+                if inside < minimum:
+                    continue
+                if is_part[index]:
+                    passed_parts.append(feature_ids[index])
+                else:
+                    passed.append(feature_ids[index])
+
+            record["passed_catchment_ids"] = ",".join(sorted(passed))
+            record["passed_part_ids"] = ",".join(sorted(passed_parts))
+            self.trace_contributors[receiver].update(passed)
+            self.trace_contributor_parts[receiver].update(passed_parts)
 
     def _reconnect_candidates(self) -> dict[str, str]:
         """Returns natural reaches to reconnect, keyed to their reason.
@@ -1246,16 +1435,50 @@ class NaturalNetworkBuilder:
         )
         catchments["area_km2"] = catchments.geometry.area / 1e6
 
-        receivers, methods = [], []
+        self._catchment_owners = set(catchments["source_id"])
+
+        receivers, methods, path_ends = [], [], []
         for source_id, catchment_role in zip(
             catchments["source_id"], catchments["network_role"]
         ):
-            receiver, method = self._hru_route(source_id, catchment_role)
+            receiver, method, last = self._hru_route(source_id, catchment_role)
             receivers.append(receiver)
             methods.append(method)
+            path_ends.append(last)
 
         catchments["hru_to_source_id"] = receivers
         catchments["hru_routing"] = methods
+        catchments["hru_path_end_source_id"] = path_ends
+        catchments["hru_trace_distance_m"] = np.nan
+
+        self._trace_catchment_paths(catchments)
+
+        contributors = getattr(self, "trace_contributors", {})
+        part_contributors = getattr(self, "trace_contributor_parts", {})
+        catchments["trace_contributor_ids"] = [
+            ",".join(sorted(contributors.get(source_id, ())))
+            for source_id in catchments["source_id"]
+        ]
+        catchments["n_trace_contributors"] = [
+            len(contributors.get(source_id, ()))
+            for source_id in catchments["source_id"]
+        ]
+        catchments["trace_contributor_part_ids"] = [
+            ",".join(sorted(part_contributors.get(source_id, ())))
+            for source_id in catchments["source_id"]
+        ]
+        catchments["n_trace_contributor_parts"] = [
+            len(part_contributors.get(source_id, ()))
+            for source_id in catchments["source_id"]
+        ]
+
+        catchments["hru_next_source_id"] = [
+            self._next_on_path(source_id, routing, receiver)
+            for source_id, routing, receiver in zip(
+                catchments["source_id"], catchments["hru_routing"],
+                catchments["hru_to_source_id"],
+            )
+        ]
         catchments["hru_reaches_outlet"] = (
             catchments["hru_to_source_id"].map(f["reaches_outlet"])
             .fillna(0)
@@ -1268,44 +1491,178 @@ class NaturalNetworkBuilder:
         self,
         source_id: str,
         role: str,
-    ) -> tuple[str | None, str]:
+    ) -> tuple[str | None, str, str | None]:
         """Returns the natural flowline a catchment's HRU drains to.
 
-        Divergence and canal-fed catchments keep their NHD routing: follow
-        the removed flowline's original downstream links through removed
-        divergence and canal-fed reaches to the first natural flowline.
-        Ditch catchments are cleared for the orphan step.
+        Removed-flowline catchments follow the removed flowline's original
+        NHD downstream links through removed reaches to the first natural
+        flowline. Which removed reaches may be passed through depends on
+        ``preserve_ditch_routing``: when True, any removed reach (ditches
+        included); when False, only divergence and canal-fed reaches, and
+        ditch catchments are left pending.
+
+        Returns:
+            Receiver source_id (or None), the hru_routing method, and the
+            last flowline on the path when it ended without a natural
+            receiver (the start point for a flow trace).
         """
         f = self.flowlines
+        canal = self.config.preserve_ditch_routing
 
         if role == "natural":
-            return source_id, "own_flowline"
-        if role == "removed_artificial":
-            return None, "pending_ditch"
+            return source_id, "own_flowline", None
         if role == "nhd_sink":
-            return None, "pending_sink"
-        if role not in ("removed_divergence", "removed_canal_fed"):
-            return None, "pending_missing_flowline"
+            return None, "pending_sink", None
+        if role == "removed_artificial" and not canal:
+            return None, "pending_ditch", None
+        if role not in ("removed_artificial", "removed_divergence",
+                        "removed_canal_fed"):
+            return None, "pending_missing_flowline", None
 
-        passable = {"minor_divergence", "divergence_branch", "canal_fed_branch"}
+        soft = {"minor_divergence", "divergence_branch", "canal_fed_branch"}
+        passable = soft | ({"artificial"} if canal else set())
+
         node = f.at[source_id, "original_to_source_id"]
+        last = source_id
         seen = {source_id}
+        through_ditch = role == "removed_artificial"
 
         while isinstance(node, str) and node in f.index and node not in seen:
             seen.add(node)
             node_class = f.at[node, "flow_class"]
             if node_class == "natural":
-                kind = (
-                    "preserved_divergence"
-                    if role == "removed_divergence"
-                    else "preserved_canal_fed"
-                )
-                return node, kind
+                if role == "removed_artificial":
+                    kind = "preserved_ditch"
+                elif through_ditch:
+                    kind = "preserved_via_ditch"
+                elif role == "removed_divergence":
+                    kind = "preserved_divergence"
+                else:
+                    kind = "preserved_canal_fed"
+                return node, kind, None
             if node_class not in passable:
-                return None, "pending_via_ditch"
+                return None, "pending_via_ditch", None
+            if node_class == "artificial":
+                through_ditch = True
+            last = node
             node = f.at[node, "original_to_source_id"]
 
-        return None, "pending_no_downstream"
+        # Path ended (terminal, loop, or left the domain) with no natural
+        # receiver: trace from the end of the last flowline on the path.
+        return None, "pending_no_downstream", last
+
+    def _next_on_path(
+        self,
+        source_id: str,
+        routing: str,
+        receiver: str | None,
+    ) -> str | None:
+        """Returns the next flowline on a catchment's routing path that owns
+        a catchment, for sequential catchment-to-catchment routing.
+
+        Preserved and traced catchments follow their removed flowline's
+        original NHD path. Instead of pointing every catchment on a ditch
+        straight at the natural receiver at the ditch's end, each points at
+        the next catchment along the ditch, so routing steps down the ditch
+        one catchment at a time. When no catchment lies between the
+        catchment and its receiver, the receiver is the next step.
+        Own-flowline and pending catchments return None (Reroute.py uses the
+        natural network for the former; the latter have no path yet).
+        """
+        if receiver is None or routing == "own_flowline" or str(
+            routing
+        ).startswith("pending"):
+            return None
+
+        f = self.flowlines
+        owners = self._catchment_owners
+        node = f.at[source_id, "original_to_source_id"]
+        seen = {source_id}
+
+        while isinstance(node, str) and node in f.index and node not in seen:
+            if node == receiver or node in owners:
+                return node
+            seen.add(node)
+            node = f.at[node, "original_to_source_id"]
+
+        # Path ended before the receiver (traced catchments): the trace
+        # carries the last step.
+        return receiver
+
+    def _trace_catchment_paths(self, catchments: gpd.GeoDataFrame) -> None:
+        """Routes pending_no_downstream catchments by D8 flow trace.
+
+        Starts at the downstream end of the last flowline on the
+        catchment's path and follows D8 to the first natural flowline.
+        Assigning an HRU to a receiver cannot create a loop in the flowline
+        network, so no cycle check is needed here.
+        """
+        if not self.config.trace_no_downstream:
+            return
+        if self.config.flow_direction_path is None:
+            tqdm.write("No flow-direction raster; no_downstream catchments "
+                       "stay pending.")
+            return
+
+        f = self.flowlines
+        todo = catchments.index[
+            (catchments["hru_routing"] == "pending_no_downstream")
+            & catchments["hru_path_end_source_id"].notna()
+        ]
+        if todo.empty:
+            return
+
+        ends = {
+            idx: downstream_end(
+                f.at[catchments.at[idx, "hru_path_end_source_id"], "geometry"]
+            )
+            for idx in todo
+        }
+        xs = [p.x for p in ends.values()]
+        ys = [p.y for p in ends.values()]
+        pad = self.config.dem_max_trace_m + 500.0
+        tracer = D8Tracer(
+            self.config.flow_direction_path,
+            self.config.flow_direction_encoding,
+            (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad),
+            self.config.work_crs,
+        )
+
+        natural = f.loc[self._natural_ids()]
+        tree = shapely.STRtree(natural.geometry.values)
+        tree_ids = natural.index.to_numpy()
+        snap = self.config.dem_snap_m or max(15.0, 1.5 * tracer.cell_size)
+
+        self.catchment_traces: list[dict[str, Any]] = []
+        for idx in tqdm(todo, desc="Tracing no-downstream catchments",
+                        unit="catchment"):
+            end = ends[idx]
+            cells, stop = tracer.trace(end.x, end.y,
+                                       self.config.dem_max_trace_m)
+            if not cells:
+                continue
+            points = shapely.points(np.asarray(cells))
+            hits = tree.query(points, predicate="dwithin", distance=snap)
+            if len(hits[0]) == 0:
+                continue
+
+            first = int(np.argmin(hits[0]))
+            cell_index, tree_index = int(hits[0][first]), int(hits[1][first])
+            receiver = str(tree_ids[tree_index])
+            line = LineString([end] + [Point(c) for c in
+                                       cells[: cell_index + 1]])
+
+            catchments.at[idx, "hru_to_source_id"] = receiver
+            catchments.at[idx, "hru_routing"] = "traced_no_downstream"
+            catchments.at[idx, "hru_trace_distance_m"] = float(line.length)
+            self.catchment_traces.append({
+                "catchment_id": catchments.at[idx, "catchment_id"],
+                "path_end_source_id": catchments.at[
+                    idx, "hru_path_end_source_id"],
+                "receiver_source_id": receiver,
+                "distance_m": float(line.length),
+                "geometry": line,
+            })
 
     # ------------------------------------------------------------------
     # QA and outputs
@@ -1356,6 +1713,19 @@ class NaturalNetworkBuilder:
             "natural_network_status_counts": counts(
                 natural["network_status"]
             ),
+            **self._crack_counts(),
+            "trace_contributor_part_receivers": int(sum(
+                1 for v in getattr(self, "trace_contributor_parts",
+                                   {}).values() if v)),
+            "trace_contributor_parts": int(len(set().union(
+                *getattr(self, "trace_contributor_parts", {}).values()))
+                if getattr(self, "trace_contributor_parts", {}) else 0),
+            "trace_contributor_receivers": int(sum(
+                1 for v in getattr(self, "trace_contributors", {}).values()
+                if v)),
+            "trace_contributor_catchments": int(len(set().union(
+                *getattr(self, "trace_contributors", {}).values()))
+                if getattr(self, "trace_contributors", {}) else 0),
             "repair_method_counts": (
                 counts(repairs["method"].fillna("unresolved"))
                 if not repairs.empty
@@ -1409,6 +1779,52 @@ class NaturalNetworkBuilder:
 
         return report
 
+    def _crack_counts(self) -> dict[str, int]:
+        """Counts for the QA report: cracked ditches and their parts."""
+        parts = getattr(self, "ditch_parts", None)
+        if parts is None or parts.empty:
+            return {"cracked_ditch_catchments": 0, "cracked_ditch_parts": 0,
+                    "cracked_multipart_ditches": 0}
+        return {
+            "cracked_ditch_catchments": int(
+                parts["parent_catchment_id"].nunique()),
+            "cracked_ditch_parts": int(len(parts)),
+            "cracked_multipart_ditches": int(
+                parts.loc[parts["n_parts"] > 1,
+                          "parent_catchment_id"].nunique()),
+        }
+
+    def _cracked_ditch_layer(
+        self,
+        catchments: gpd.GeoDataFrame,
+    ) -> gpd.GeoDataFrame:
+        """Returns ditch parts with their parent's routing attributes."""
+        parts = getattr(self, "ditch_parts", None)
+        if parts is None or parts.empty:
+            return gpd.GeoDataFrame(geometry=[], crs=self.config.work_crs)
+        inherit = [c for c in ("catchment_id", "source_id", "network_role",
+                               "hru_routing", "hru_to_source_id",
+                               "hru_next_source_id", "to_source_id",
+                               "reaches_outlet")
+                   if c in catchments.columns]
+        parent = pd.DataFrame(catchments[inherit]).rename(
+            columns={"catchment_id": "parent_catchment_id",
+                     "source_id": "parent_source_id"})
+        parent["parent_catchment_id"] = parent["parent_catchment_id"].astype(
+            str)
+        return gpd.GeoDataFrame(
+            parts.merge(parent, on="parent_catchment_id", how="left"),
+            geometry="geometry", crs=self.config.work_crs,
+        )
+
+    def _catchment_trace_layer(self) -> gpd.GeoDataFrame:
+        """Returns the no-downstream catchment flow traces for review."""
+        traces = getattr(self, "catchment_traces", [])
+        if not traces:
+            return gpd.GeoDataFrame(geometry=[], crs=self.config.work_crs)
+        return gpd.GeoDataFrame(traces, geometry="geometry",
+                                crs=self.config.work_crs)
+
     def _write(
         self,
         catchments: gpd.GeoDataFrame,
@@ -1425,7 +1841,8 @@ class NaturalNetworkBuilder:
         repair_columns = ["source_id", "reconnect_reason",
                           "original_to_source_id",
                           "removed_receiver_class", "receiver_source_id",
-                          "method", "distance_m", "attempts"]
+                          "method", "distance_m", "passed_catchment_ids",
+                          "passed_part_ids", "attempts"]
         repairs = pd.DataFrame(self.repairs, columns=repair_columns + ["geometry"])
         repair_layer = gpd.GeoDataFrame(
             repairs[repairs["geometry"].notna()],
@@ -1443,6 +1860,8 @@ class NaturalNetworkBuilder:
             ],
             "natural_repairs": repair_layer,
             "natural_catchments": catchments,
+            "natural_catchment_traces": self._catchment_trace_layer(),
+            "cracked_ditches": self._cracked_ditch_layer(catchments),
         }
 
         for name, gdf in tqdm(layers.items(), desc="Writing", unit="layer"):
@@ -1459,8 +1878,6 @@ class NaturalNetworkBuilder:
         snapshot = cfg.to_dict()
         snapshot["created_utc"] = report["created_utc"]
         write_toml(snapshot, cfg.qa_dir / "natural_network_config.toml")
-
-        self._plot(natural, removed, repair_layer, catchments)
 
 
 # =============================================================================
@@ -1487,7 +1904,9 @@ def main() -> None:
         methods=("passthrough", "dem_trace", "extension"),
         drop_divergence_branches=True,
         remove_artificial=True,
-        remove_canal_fed=True
+        remove_canal_fed=True,
+        preserve_ditch_routing=True,
+        crack_ditches=True
     )
 
     report = NaturalNetworkBuilder(config).run()

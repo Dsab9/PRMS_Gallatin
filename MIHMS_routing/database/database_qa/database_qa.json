@@ -1,0 +1,16 @@
+{
+  "created_utc": "2026-11-27T23:33:44.871654+00:00",
+  "catchments": 6963,
+  "huc12s": 51,
+  "huc12_clean": 16,
+  "huc12_clean_area_pct": 26.68,
+  "huc12_outlet_catchments": 134,
+  "huc12_with_multiple_outlets": 20,
+  "huc12_links": 133,
+  "catchments_huc12_by_nearest": 0,
+  "forest_roots": 55,
+  "artificial_catchments": 313,
+  "behind_artificial_catchments": 346,
+  "behind_artificial_area_km2": 306.92,
+  "ditch_parts": 419
+}

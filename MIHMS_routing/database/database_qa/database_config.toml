@@ -1,0 +1,15 @@
+data_dir = "C:\\Users\\CND367\\Documents\\Python_Scripts\\PRMS\\PRMS_Gallatin\\Domain_Builder\\Logan"
+gpkg_name = "nhdhr.gpkg"
+db_dir = "C:\\Users\\CND367\\Documents\\Python_Scripts\\PRMS\\PRMS_Gallatin\\MIHMS_routing\\database"
+db_name = "domain.sqlite"
+catchment_layer = "domain_catchments"
+segment_layer = "model_segments"
+huc12_layer = "prepared_huc12"
+work_crs = "EPSG:5070"
+ditch_parts_layer = "cracked_ditches"
+include_ditch_parts = true
+update_catchment_layer = true
+include_geometry = true
+simplify_m = 0.0
+write_parquet = false
+created_utc = "2026-11-27T23:33:44.871654+00:00"

@@ -45,7 +45,11 @@ Catchments and HRUs:
                                   flowline that has one (flowlines without a
                                   catchment, such as some connectors, are
                                   skipped)
-        preserved catchments      the catchment of the receiving flowline
+        preserved and traced      the next catchment along the original
+        catchments                NHD path (``hru_next_source_id``), so
+                                  ditches and braids route one catchment at
+                                  a time; the receiving flowline's catchment
+                                  when none lies between
         pending catchments        none until Route_Orphans.py assigns them
         outlet catchment          none
 
@@ -342,6 +346,12 @@ class DendriticRouter:
         catchments["hru_to_source_id"] = catchments["hru_to_source_id"].map(
             clean_id
         )
+        if "hru_next_source_id" in catchments.columns:
+            catchments["hru_next_source_id"] = catchments[
+                "hru_next_source_id"
+            ].map(clean_id)
+        else:
+            catchments["hru_next_source_id"] = None
         if catchments["catchment_id"].duplicated().any():
             raise ValueError("Duplicate catchment_id values.")
 
@@ -561,7 +571,7 @@ class DendriticRouter:
 
         Walks the final flowline network from the catchment's starting
         flowline (its own flowline's downstream link, or its receiver for
-        preserved catchments) until a flowline that owns a catchment is
+        preserved and traced catchments) until a flowline that owns a catchment is
         reached. Returns the catchment IDs and the number of catchment-less
         flowlines skipped (-1 when there is none).
         """
@@ -582,14 +592,16 @@ class DendriticRouter:
         results: list[str | None] = []
         hop_counts: list[int] = []
 
-        for catchment_id, routing, own_source, receiver in zip(
+        for catchment_id, routing, own_source, receiver, next_source in zip(
             hrus["catchment_id"], hrus["hru_routing"], hrus["source_id"],
-            hrus["hru_to_source_id"],
+            hrus["hru_to_source_id"], hrus["hru_next_source_id"],
         ):
             if routing == "own_flowline":
                 start = to_map.get(own_source)
-            elif str(routing).startswith("preserved") and receiver:
-                start = receiver
+            elif receiver and not str(routing).startswith("pending"):
+                # preserved_* and traced_*: step to the next catchment on
+                # the original path (sequential), else the receiver.
+                start = next_source or receiver
             else:
                 results.append(None)
                 hop_counts.append(-1)
@@ -879,7 +891,6 @@ def main() -> None:
         ),
         gpkg_name="nhdhr.gpkg",
         add_repair_length=True,
-        extend_segment_geometry=True,
     )
 
     report = DendriticRouter(config).build()
