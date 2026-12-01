@@ -62,12 +62,15 @@ leave holes inside a watershed where canal strips pass through it. With
 
     1. Footprint: the outline of the watershed's catchments in that HUC12
        and HUC12s within ``fill_context_steps`` WBD links (default 2), holes
-       filled, buffered outward by ``fill_buffer_m`` (default 50 m, which
-       also catches small connector catchments along the edge). The walked
+       filled, buffered outward by ``fill_buffer_m`` (default 100 m). The walked
        HUC12s' WBD neighbors (not taken whole) are checked too.
-    2. Any catchment in that HUC12 that is not in the watershed, has at
+    2. Only canal catchments are candidates (``behind_artificial``: ditch
+       catchments and catchments whose water reaches the network through a
+       ditch); natural catchments belong to their own networks and are
+       never added by geometry. Any candidate in that HUC12 that is not in
+       the watershed, has at
        least ``fill_min_inside`` of its area within the footprint (default
-       1.0: completely within), and is not a sink (``routing_status``
+       0.45), and is not a sink (``routing_status``
        sink_retained or routed_to_sink) is added. It counts in the
        watershed's catchments, area, and GeoJSON.
 
@@ -184,8 +187,8 @@ class WatershedConfig:
         chain_trace_contributors: bool = False,
         trace_contributors_exclude_ditches: bool = True,
         fill_canals: bool = True,
-        fill_buffer_m: float = 50.0,
-        fill_min_inside: float = 1.0,
+        fill_buffer_m: float = 100.0,
+        fill_min_inside: float = 0.45,
         fill_context_steps: int = 2,
     ) -> None:
         """Initializes and validates query settings."""
@@ -728,13 +731,20 @@ class WatershedFinder:
         check -= whole
 
         sinks = ",".join("?" * len(SINK_STATUSES))
+        canal_only = (" AND behind_artificial = 1"
+                      if "behind_artificial" in self._columns("catchments")
+                      else "")
         added: list[str] = []
         added_parts: list[str] = []
 
         for huc in sorted(h for h in check if h):
+            # Canal catchments only (behind_artificial): natural catchments
+            # near the edge belong to their own networks and are never
+            # added by geometry.
             candidates = [r[0] for r in self.db.execute(
                 "SELECT catchment_id FROM catchments WHERE huc12 = ? "
-                f"AND COALESCE(routing_status, '') NOT IN ({sinks})",
+                f"AND COALESCE(routing_status, '') NOT IN ({sinks})"
+                f"{canal_only}",
                 [huc, *SINK_STATUSES],
             ) if r[0] not in ids]
             part_candidates: list[str] = []
@@ -1155,6 +1165,10 @@ class WatershedFinder:
         return {h: self._outline_cache[h] for h in hucs
                 if h in self._outline_cache}
 
+    def _columns(self, table: str) -> set[str]:
+        """Returns a table's column names."""
+        return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+
     def _has_table(self, name: str) -> bool:
         """Returns True if the database has a table."""
         return self.db.execute(
@@ -1195,8 +1209,8 @@ def main() -> None:
         chain_trace_contributors=False,  # contributors of contributors (don't use this, like ever)
         trace_contributors_exclude_ditches=True,  # skip ditch contributors
         fill_canals=True,       # geometry check on/off
-        fill_buffer_m=50.0,     # outward buffer on the footprint
-        fill_min_inside=1.0,    # completely within (parts make this work)
+        fill_buffer_m=100.0,     # outward buffer on the footprint
+        fill_min_inside=0.45,    # share of a candidate inside the footprint
         fill_context_steps=2,   # WBD links of context for the footprint
         use_ditch_parts=True,   # cracked ditch parts instead of whole ditches
     ))

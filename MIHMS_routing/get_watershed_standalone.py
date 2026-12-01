@@ -39,10 +39,13 @@ watershed is assembled in three steps:
        the outline of the watershed's catchments and parts in that HUC12
        and HUC12s within ``fill_context_steps`` WBD links (default 2),
        holes filled, buffered outward by
-       ``fill_buffer_m``. Any other non-sink catchment in that HUC12 with
-       at least ``fill_min_inside`` of its area inside the footprint
-       (1.0 = completely within) is added; with ditch parts in use, ditch
-       catchments are tested part by part. One pass, so the boundary
+       ``fill_buffer_m`` (default 100 m). Only canal catchments are
+       candidates (``behind_artificial``: ditch catchments and catchments
+       whose water reaches the network through a ditch); natural catchments
+       belong to their own networks and are never added by geometry. A
+       non-sink candidate in that HUC12 with at least ``fill_min_inside``
+       (default 0.45) of its area inside the footprint is added; with ditch
+       parts in use, ditch catchments are tested part by part. One pass, so the boundary
        cannot creep outward. HUC12s taken whole are not checked.
 
 Speed: when the database has the ``huc12_outline`` table (each HUC12's
@@ -147,7 +150,8 @@ class WatershedConfig:
         fill_canals: Run the canal-fill geometry check. False skips it.
         fill_buffer_m: Outward buffer applied to the footprint.
         fill_min_inside: Share of a candidate's area that must lie within
-            the footprint for it to be added (1.0 = completely within).
+            the footprint for it to be added (1.0 = completely within;
+            default 0.45).
         fill_context_steps: WBD links around each checked HUC12 whose
             watershed catchments form the footprint (2 catches holes
             enclosed with help from neighbors of neighbors).
@@ -163,8 +167,8 @@ class WatershedConfig:
         add_trace_contributors: bool = True,
         trace_contributors_exclude_ditches: bool = True,
         fill_canals: bool = True,
-        fill_buffer_m: float = 50.0,
-        fill_min_inside: float = 1.0,
+        fill_buffer_m: float = 100.0,
+        fill_min_inside: float = 0.45,
         fill_context_steps: int = 2,
     ) -> None:
         """Initializes and validates query settings."""
@@ -669,13 +673,20 @@ class WatershedFinder:
         check -= whole
 
         sinks = ",".join("?" * len(SINK_STATUSES))
+        canal_only = (" AND behind_artificial = 1"
+                      if "behind_artificial" in self._columns("catchments")
+                      else "")
         added: list[str] = []
         added_parts: list[str] = []
 
         for huc in sorted(h for h in check if h):
+            # Canal catchments only (behind_artificial): natural catchments
+            # near the edge belong to their own networks and are never
+            # added by geometry.
             candidates = [r[0] for r in self.db.execute(
                 "SELECT catchment_id FROM catchments WHERE huc12 = ? "
-                f"AND COALESCE(routing_status, '') NOT IN ({sinks})",
+                f"AND COALESCE(routing_status, '') NOT IN ({sinks})"
+                f"{canal_only}",
                 [huc, *SINK_STATUSES],
             ) if r[0] not in ids]
             part_candidates: list[str] = []
@@ -960,16 +971,16 @@ def main() -> None:
         add_trace_contributors=True,     # catchments crossed by traces
         trace_contributors_exclude_ditches=True,  # skip whole-ditch ones
         fill_canals=True,                # canal-fill geometry check
-        fill_buffer_m=50.0,              # outward buffer on the footprint
-        fill_min_inside=1.0,             # completely within
+        fill_buffer_m=100.0,              # outward buffer on the footprint
+        fill_min_inside=0.45,             # share of a candidate inside
     ))
 
-    flowline_id = "23002900056198"  # replace with a source_id from the map
+    flowline_id = "23002900069187"  # replace with a source_id from the map
     shed = finder.watershed(flowline_id)
     print(shed.summary())
 
     # One dissolved outline (dissolve=True) or one feature per catchment.
-    path = finder.write_geojson(shed, db_dir, "test.geojson", dissolve=True)
+    path = finder.write_geojson(shed, db_dir, "test.geojson", dissolve=False)
     print(f"Wrote {path}")
 
     finder.close()
@@ -977,3 +988,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
