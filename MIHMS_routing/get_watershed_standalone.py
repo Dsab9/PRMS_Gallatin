@@ -1260,7 +1260,7 @@ def main() -> None:
         fill_buffer_m=150.0,              # outward buffer on the footprint
         fill_min_inside=0.45,             # share of a candidate inside
         fill_scope="home",                # check only the selected HUC12
-        fill_respects_cracked_routing=True,  # trust terrain-routed pieces
+        fill_respects_cracked_routing=False,  # trust terrain-routed pieces
     ))
 
     flowline_id = "23002900032471"  # replace with a source_id from the map

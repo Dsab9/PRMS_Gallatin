@@ -338,6 +338,10 @@ class OrphanConfig:
         work_crs: Projected CRS for areas and adjacency.
         write_label_raster: Also write the drains-to labels for orphan cells
             as a GeoTIFF for review.
+        pass_through_ditches: Orphan cell traces pass through ditch and
+            via-ditch catchments to the first natural receiver, instead of
+            routing orphans into canals (where they would count as ditch
+            drainage). Matches how terrain cracking routes ditch pieces.
         consolidate_ditch_pieces: Merge the refactor step's terrain-cracked
             ditch pieces into drainage units using the final catchment
             routing (see ``merge_pieces``), writing them back as
@@ -349,8 +353,8 @@ class OrphanConfig:
         min_piece_area_ha: Then merge pieces smaller than this into the
             touching piece they share the most boundary with (0 = off).
         min_island_m2: After merging, detached fragments of a piece under
-            this area join the sibling piece they touch most (removes D8
-            speckle on flat ground; 0 = off).
+            this area (default 2 ha) join the sibling piece they touch most,
+            removing D8 speckle and stray blobs on flat ground (0 = off).
         ditch_piece_layer: Ditch piece layer written by the refactor step.
     """
 
@@ -368,10 +372,11 @@ class OrphanConfig:
         max_trace_m: float = 20000.0,
         work_crs: str = "EPSG:5070",
         write_label_raster: bool = False,
+        pass_through_ditches: bool = True,
         consolidate_ditch_pieces: bool = True,
         merge_equivalent_pieces: int = 3,
         min_piece_area_ha: float = 10.0,
-        min_island_m2: float = 5000.0,
+        min_island_m2: float = 20000.0,
         ditch_piece_layer: str = "cracked_ditches",
     ) -> None:
         """Initializes and validates orphan-routing settings."""
@@ -418,6 +423,7 @@ class OrphanConfig:
         self.max_trace_m = float(max_trace_m)
         self.work_crs = str(work_crs)
         self.write_label_raster = bool(write_label_raster)
+        self.pass_through_ditches = bool(pass_through_ditches)
         self.consolidate_ditch_pieces = bool(consolidate_ditch_pieces)
         self.merge_equivalent_pieces = int(merge_equivalent_pieces)
         self.min_piece_area_ha = float(min_piece_area_ha)
@@ -465,6 +471,7 @@ class OrphanConfig:
             "max_trace_m": self.max_trace_m,
             "work_crs": self.work_crs,
             "write_label_raster": self.write_label_raster,
+            "pass_through_ditches": self.pass_through_ditches,
             "consolidate_ditch_pieces": self.consolidate_ditch_pieces,
             "merge_equivalent_pieces": self.merge_equivalent_pieces,
             "min_piece_area_ha": self.min_piece_area_ha,
@@ -705,6 +712,22 @@ class OrphanRouter:
             dtype="int32",
         )
 
+        # Which catchments can receive an orphan. With
+        # ``pass_through_ditches``, ditch and via-ditch catchments are passed
+        # through (as terrain cracking does), so orphan cells continue
+        # across canal strips to the first natural receiver instead of being
+        # routed into a canal.
+        receivable = np.ones(len(ordered) + 1, dtype=bool)
+        if c.pass_through_ditches:
+            role = ordered.get("network_role",
+                               pd.Series("", index=ordered.index))
+            routing = ordered.get("hru_routing",
+                                  pd.Series("", index=ordered.index))
+            ditch = (role.eq("removed_artificial")
+                     | routing.isin(("preserved_ditch", "preserved_via_ditch",
+                                     "pending_ditch", "pending_via_ditch")))
+            receivable[1:] = ~ditch.to_numpy()
+
         next_catchment = np.full((rows, cols), UNVISITED, np.int32)
         orphan_cells = is_orphan_index[catchment_index]
         start_rows, start_cols = np.nonzero(orphan_cells)
@@ -733,7 +756,7 @@ class OrphanRouter:
                     break  # D8 loop
 
                 here = catchment_index[r, col]
-                if here != 0 and here != own:
+                if here != 0 and here != own and receivable[here]:
                     result = int(here)
                     break
                 if here == own:
@@ -1259,4 +1282,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
