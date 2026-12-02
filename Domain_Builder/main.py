@@ -6,7 +6,11 @@ Stages, in order:
     2. refactor  Refactor_Flowlines.py  natural network + catchment routing
     3. reroute   Reroute.py             segments, catchments, HRUs
     4. orphans   Route_Orphans.py       route remaining orphan catchments
-    5. plots     Plotting.py            QA maps
+    5. database  Build_Database.py      SQLite catchment database (HUC12
+                                        outlet fields, upstream intervals)
+    6. plots     Plotting.py            QA maps
+
+Watershed queries (get_watershed.py) read the database from stage 5.
 
 Edit the settings section below, set the stage switches, and run:
 
@@ -22,6 +26,7 @@ stages run, their timings, and the headline QA numbers.
 from __future__ import annotations
 
 import importlib
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,10 +72,11 @@ HU4_CODES = ("1002",)
 
 # Rasters. The flow direction should come from a DEM that is not burned
 # with NHD lines; the sink test needs the raw (unfilled) DEM.
-RASTER_DIR = Path(r"C:\Users\CND367\Documents\PRMS\shapefiles")
-FLOW_DIRECTION_NAME = "Gallatin_10mDEM_FlowDir.tif"
+RASTER_DIR = Path(r"C:\Users\CND367\Documents\PRMS\rasters")
+FLOW_DIRECTION_NAME = "Gallatin_10m_flowdir.tif"
 FLOW_DIRECTION_ENCODING = "esri"
 RAW_DEM_NAME = "Gallatin_10mDEM.tif"
+
 
 # ---------------------------------------------------------------------------
 # Domain: set exactly one of DOMAIN_LAYER or OUTLET_HUC12
@@ -119,8 +125,13 @@ WATERBODY_FTYPES = (390, 436)  # LakePond, Reservoir
 # Route orphans
 # ---------------------------------------------------------------------------
 
-SINK_ELEVATION_BUFFER_M: float | None = 0.5
+SINK_ELEVATION_BUFFER_M: float | None = 1.0
 WRITE_LABEL_RASTER = True
+
+# Ditch piece consolidation (after orphan routing, using the final routing).
+CONSOLIDATE_DITCH_PIECES = True
+MERGE_EQUIVALENT_PIECES = 3     # receivers within this many catchments
+MIN_PIECE_AREA_HA = 10.0        # then merge pieces smaller than this
 
 # ---------------------------------------------------------------------------
 # Plots
@@ -234,6 +245,9 @@ def run_orphans() -> dict[str, Any]:
         else None,
         sink_elevation_buffer_m=SINK_ELEVATION_BUFFER_M,
         write_label_raster=WRITE_LABEL_RASTER,
+        consolidate_ditch_pieces=CONSOLIDATE_DITCH_PIECES,
+        merge_equivalent_pieces=MERGE_EQUIVALENT_PIECES,
+        min_piece_area_ha=MIN_PIECE_AREA_HA,
     )
     return module.OrphanRouter(config).run()
 
@@ -420,4 +434,3 @@ def write_summary(
 
 if __name__ == "__main__":
     main()
-

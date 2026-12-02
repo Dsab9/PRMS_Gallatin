@@ -74,8 +74,23 @@ multipart polygons strung along a canal for kilometers. A new layer,
 ``cracked_ditches``, holds one row per polygon part of every ditch
 catchment (single-part ditches get one part), with ID
 ``<catchment_id>_NN`` numbered by part area, largest first. Parts are
-geometry only: all routing stays on the parent catchment. Trace
-contributors then record the specific ditch parts a trace crosses
+geometry only: all routing stays on the parent catchment.
+
+Terrain cracking (``terrain_crack_ditches``, default on with a flow-direction
+raster): each polygon part is further split by where its cells drain. Every
+cell is traced down the D8 raster to the first catchment that is not a ditch
+or via-ditch catchment; cells sharing a receiver form one piece, and the
+piece records it as ``cracked_to_catchment_id`` ("cracked routing"). The
+parent's original ditch routing is untouched, so canals can still be
+reinserted with their conveyance routing; get_watershed.py can use the
+cracked routing to add the pieces that drain into a watershed. To keep
+pieces meaningful drainage units rather than slivers: a part whose cells
+mostly drain one way (at least ``terrain_crack_keep_purity``) stays whole,
+and pieces smaller than ``terrain_crack_min_m2`` or
+``terrain_crack_min_share`` of their part are merged into a neighboring
+piece of the same part. Without a raster, parts are polygon parts
+(``crack_method`` = polygon). Trace contributors then record the specific
+ditch pieces a trace crosses
 (``trace_contributor_part_ids``) instead of whole ditch catchments, so a
 watershed picks up only the pieces the trace actually passes through.
 
@@ -241,6 +256,21 @@ class NaturalNetworkConfig:
         crack_ditches: Write ``cracked_ditches`` (one row per polygon part
             of each ditch catchment, ID ``<catchment_id>_NN``) and record
             trace contributors by ditch part. Routing is unchanged.
+        terrain_crack_ditches: Split each ditch part by D8 receiver (needs
+            ``flow_direction``) and record ``cracked_to_catchment_id``.
+        terrain_crack_min_m2: Pieces smaller than this (default 1 ha) are
+            merged into a neighboring piece of the same part. Larger values
+            give fewer pieces but mix drainage: at 5 ha, about 60% of pieces
+            drain mostly to receivers other than their own.
+        terrain_crack_min_share: Pieces smaller than this share of their
+            part are merged too (0 = off).
+        terrain_crack_keep_purity: A part whose majority receiver gets at
+            least this share of its cells stays whole (one piece).
+        terrain_crack_sieve_m2: Before polygonizing, groups of cells smaller
+            than this (default 0.5 ha) join their largest neighbor, which
+            removes D8 speckle on flat ground (0 = off).
+        terrain_crack_pad_m: Margin around the ditch parts for the raster
+            window; traces leaving it get no receiver.
         record_trace_contributors: Record the catchments each accepted
             repair path passes through on the receiver's catchment
             (``trace_contributor_ids``).
@@ -286,6 +316,12 @@ class NaturalNetworkConfig:
         preserve_ditch_routing: bool = False,
         trace_no_downstream: bool = True,
         crack_ditches: bool = True,
+        terrain_crack_ditches: bool = True,
+        terrain_crack_min_m2: float = 10000.0,
+        terrain_crack_min_share: float = 0.0,
+        terrain_crack_keep_purity: float = 0.98,
+        terrain_crack_sieve_m2: float = 5000.0,
+        terrain_crack_pad_m: float = 5000.0,
         record_trace_contributors: bool = True,
         trace_contributor_min_m: float = 10.0,
         methods: tuple[str, ...] = ("passthrough", "dem_trace", "extension"),
@@ -347,6 +383,12 @@ class NaturalNetworkConfig:
         self.preserve_ditch_routing = bool(preserve_ditch_routing)
         self.trace_no_downstream = bool(trace_no_downstream)
         self.crack_ditches = bool(crack_ditches)
+        self.terrain_crack_ditches = bool(terrain_crack_ditches)
+        self.terrain_crack_min_m2 = float(terrain_crack_min_m2)
+        self.terrain_crack_min_share = float(terrain_crack_min_share)
+        self.terrain_crack_keep_purity = float(terrain_crack_keep_purity)
+        self.terrain_crack_sieve_m2 = float(terrain_crack_sieve_m2)
+        self.terrain_crack_pad_m = float(terrain_crack_pad_m)
         self.record_trace_contributors = bool(record_trace_contributors)
         self.trace_contributor_min_m = float(trace_contributor_min_m)
 
@@ -423,6 +465,12 @@ class NaturalNetworkConfig:
             "preserve_ditch_routing": self.preserve_ditch_routing,
             "trace_no_downstream": self.trace_no_downstream,
             "crack_ditches": self.crack_ditches,
+            "terrain_crack_ditches": self.terrain_crack_ditches,
+            "terrain_crack_min_m2": self.terrain_crack_min_m2,
+            "terrain_crack_min_share": self.terrain_crack_min_share,
+            "terrain_crack_keep_purity": self.terrain_crack_keep_purity,
+            "terrain_crack_sieve_m2": self.terrain_crack_sieve_m2,
+            "terrain_crack_pad_m": self.terrain_crack_pad_m,
             "record_trace_contributors": self.record_trace_contributors,
             "trace_contributor_min_m": self.trace_contributor_min_m,
             "methods": list(self.methods),
@@ -481,9 +529,49 @@ def tail_heading(geometry: Any, tail_m: float) -> tuple[float, float] | None:
     return dx / norm, dy / norm
 
 
+def drop_slivers(
+    geometry: Any,
+    min_area_m2: float = 1.0,
+    min_width_m: float = 0.5,
+) -> Any:
+    """Removes hairline polygon fragments.
+
+    Clipping raster-derived pieces leaves hairline fragments (near zero
+    width) along shared edges; they add no area but draw as stray lines.
+    A fragment is dropped if smaller than ``min_area_m2`` or thinner than
+    ``min_width_m`` on average (2 x area / perimeter). The largest fragment
+    is always kept.
+    """
+    import shapely
+    parts = [g for g in getattr(geometry, "geoms", [geometry])
+             if g.geom_type in ("Polygon", "MultiPolygon")]
+    if not parts:
+        return geometry
+    keep = [g for g in parts if g.area >= min_area_m2
+            and 2.0 * g.area / max(g.length, 1e-9) >= min_width_m]
+    if not keep:
+        keep = [max(parts, key=lambda g: g.area)]
+    return shapely.union_all(keep) if len(keep) > 1 else keep[0]
+
+
 # =============================================================================
 # D8 tracer
 # =============================================================================
+
+
+def raster_cell_size_m(source: Any) -> float:
+    """Returns a raster's cell size in meters.
+
+    For a geographic raster (degrees), converts at the raster's center
+    latitude, so trace-length limits stay in meters.
+    """
+    size = float(abs(source.transform.a))
+    if source.crs is not None and source.crs.is_geographic:
+        latitude = (source.bounds.top + source.bounds.bottom) / 2.0
+        x_m = size * 111_320.0 * np.cos(np.radians(latitude))
+        y_m = float(abs(source.transform.e)) * 110_574.0
+        return float((x_m + y_m) / 2.0)
+    return size
 
 
 class D8Tracer:
@@ -539,7 +627,7 @@ class D8Tracer:
 
             self.direction = source.read(1, window=window)
             self.transform = source.window_transform(window)
-            self.cell_size = float(abs(source.transform.a))
+            self.cell_size = raster_cell_size_m(source)
 
         self.rows, self.cols = self.direction.shape
 
@@ -635,7 +723,6 @@ class NaturalNetworkBuilder:
         graph = self._natural_graph()
         self._reconnect(graph)
         self.ditch_parts = self._crack_ditches()
-        self._record_trace_contributors()
 
         outlet = self._select_outlet(graph)
         self._finalize(graph, outlet)
@@ -960,6 +1047,244 @@ class NaturalNetworkBuilder:
 
         return gpd.GeoDataFrame(rows, columns=columns, geometry="geometry",
                                 crs=self.config.work_crs)
+
+    def _terrain_crack(
+        self,
+        catchments: gpd.GeoDataFrame,
+    ) -> gpd.GeoDataFrame:
+        """Splits each ditch part by the catchment its cells drain to.
+
+        Every cell of a part is traced down the D8 raster (memoized) to the
+        first catchment that is not a ditch or via-ditch catchment, skipping
+        cells outside every catchment. Cells with the same receiver form a
+        piece; each piece is the part clipped to those cells (edges filled
+        from the nearest cell), so pieces tile the part exactly. Small
+        pieces are merged into the neighbor sharing the longest boundary.
+
+        Returns:
+            One row per piece with ``cracked_to_catchment_id`` and
+            ``crack_method``; parts unchanged (method ``polygon``) when there
+            is no raster or terrain cracking is off.
+        """
+        parts = self.ditch_parts
+        cfg = self.config
+        parts = parts.copy()
+        parts["polygon_part"] = parts.get("part_index", 1)
+        parts["cracked_to_catchment_id"] = None
+        parts["crack_method"] = "polygon"
+        if (parts.empty or not cfg.terrain_crack_ditches
+                or cfg.flow_direction_path is None):
+            return parts
+
+        from rasterio import features as rio_features
+        from scipy import ndimage
+
+        # Receivers: any catchment except ditch and via-ditch catchments.
+        skip_routing = {"preserved_ditch", "preserved_via_ditch",
+                        "pending_ditch", "pending_via_ditch"}
+        skip = (catchments["network_role"].eq("removed_artificial")
+                | catchments["hru_routing"].isin(skip_routing))
+        ids = catchments["catchment_id"].astype(str).to_numpy()
+        order = np.argsort(~skip.to_numpy(), kind="stable")  # skip first
+
+        offsets = (ESRI_D8_OFFSETS if cfg.flow_direction_encoding == "esri"
+                   else INTERNAL_D8_OFFSETS)
+
+        with rasterio.open(cfg.flow_direction_path) as source:
+            crs = source.crs
+            cell_m = raster_cell_size_m(source)
+            bounds = gpd.GeoSeries(
+                [shapely.box(*parts.total_bounds).buffer(
+                    cfg.terrain_crack_pad_m)], crs=cfg.work_crs,
+            ).to_crs(crs).total_bounds
+            window = from_bounds(*bounds, source.transform)
+            window = window.round_offsets().round_lengths().intersection(
+                Window(0, 0, source.width, source.height))
+            direction = source.read(1, window=window)
+            transform = source.window_transform(window)
+
+        rows, cols = direction.shape
+        drow = np.zeros(direction.shape, np.int8)
+        dcol = np.zeros(direction.shape, np.int8)
+        valid = np.zeros(direction.shape, bool)
+        for code, (dr, dc) in offsets.items():
+            hit = direction == code
+            drow[hit], dcol[hit], valid[hit] = dr, dc, True
+        del direction
+
+        shapes_r = catchments.geometry.to_crs(crs).to_numpy()
+        label = rio_features.rasterize(
+            ((shapes_r[i], int(i) + 1) for i in order),
+            out_shape=(rows, cols), transform=transform, fill=0,
+            dtype="int32",
+        )
+        is_skip = np.concatenate([[True], skip.to_numpy()])
+        sieve_cells = int(cfg.terrain_crack_sieve_m2 / max(cell_m * cell_m,
+                                                           1e-6))
+        max_steps = int(cfg.dem_max_trace_m / max(cell_m, 1e-6))
+        memo = np.full((rows, cols), -1, np.int32)
+
+        def receiver(r: int, c: int) -> int:
+            path = []
+            result = 0
+            for _ in range(max_steps):
+                if memo[r, c] >= 0:
+                    result = int(memo[r, c])
+                    break
+                path.append((r, c))
+                k = label[r, c]
+                if k and not is_skip[k]:
+                    result = int(k)
+                    break
+                if not valid[r, c]:
+                    break
+                r, c = r + int(drow[r, c]), c + int(dcol[r, c])
+                if not (0 <= r < rows and 0 <= c < cols):
+                    break
+            for cell in path:
+                memo[cell] = result
+            return result
+
+        parts_r = parts.geometry.to_crs(crs)
+        to_work = Transformer.from_crs(crs, cfg.work_crs, always_xy=True)
+
+        def reproject(coords: np.ndarray) -> np.ndarray:
+            """Raster CRS -> work CRS for an (N, 2) coordinate array."""
+            x, y = to_work.transform(coords[:, 0], coords[:, 1])
+            return np.column_stack([x, y])
+
+        out_rows = []
+
+        for index, part in tqdm(parts.iterrows(), total=len(parts),
+                                desc="Terrain cracking ditch parts",
+                                unit="part", mininterval=2.0):
+            geom_r = parts_r.loc[index]
+            sub = from_bounds(*geom_r.bounds, transform)
+            sub = sub.round_offsets(op="floor").round_lengths(op="ceil")
+            sub = Window(sub.col_off - 1, sub.row_off - 1,
+                         sub.width + 2, sub.height + 2).intersection(
+                Window(0, 0, cols, rows))
+            r0, c0 = int(sub.row_off), int(sub.col_off)
+            h, w = int(sub.height), int(sub.width)
+            sub_transform = rasterio.windows.transform(sub, transform)
+            mask = rio_features.rasterize(
+                [(geom_r, 1)], out_shape=(h, w), transform=sub_transform,
+                fill=0, dtype="uint8").astype(bool)
+
+            cells = np.argwhere(mask)
+            if len(cells) == 0:
+                out_rows.append(part.to_dict())
+                continue
+
+            recv = np.array([receiver(r0 + r, c0 + c) for r, c in cells])
+            unique, counts = np.unique(recv, return_counts=True)
+            top = unique[int(np.argmax(counts))]
+            if (len(unique) == 1
+                    or counts.max() / counts.sum()
+                    >= cfg.terrain_crack_keep_purity):
+                # Mostly drains one way: keep the part whole.
+                row = part.to_dict()
+                row["cracked_to_catchment_id"] = (
+                    ids[top - 1] if top > 0 else None)
+                row["crack_method"] = "terrain"
+                out_rows.append(row)
+                continue
+
+            # Piece raster: code per receiver, edges filled from nearest.
+            code = {k: i + 1 for i, k in enumerate(unique)}
+            grid = np.zeros((h, w), np.int32)
+            grid[cells[:, 0], cells[:, 1]] = [code[k] for k in recv]
+            _, (ri, ci) = ndimage.distance_transform_edt(
+                grid == 0, return_indices=True)
+            grid = grid[ri, ci]
+            # Remove D8 speckle: groups of cells smaller than the sieve size
+            # join their largest neighbor, so pieces are not scattered
+            # islands of single cells.
+            if sieve_cells > 1:
+                grid = rio_features.sieve(grid.astype(np.int32),
+                                          size=sieve_cells, connectivity=8)
+
+            pieces = []
+            for k, i in code.items():
+                polys = [shapely.geometry.shape(g) for g, v in
+                         rio_features.shapes(grid, mask=grid == i,
+                                             transform=sub_transform)
+                         if v == i]
+                shape_r = shapely.union_all(polys)
+                shape_w = shapely.transform(shape_r, reproject)
+                piece = shape_w.intersection(part.geometry)
+                if not piece.is_empty and piece.area > 0:
+                    pieces.append([k, piece])
+
+            # Close gaps so pieces tile the part: each leftover fragment
+            # joins the piece it shares the most boundary with (not the
+            # largest piece, which scattered hairlines along other pieces'
+            # edges). Then drop hairline fragments and merge small pieces.
+            covered = shapely.union_all([p for _, p in pieces])
+            rest = part.geometry.difference(covered)
+            if not rest.is_empty and pieces:
+                for fragment in getattr(rest, "geoms", [rest]):
+                    if fragment.is_empty:
+                        continue
+                    edge = fragment.buffer(0.01)
+                    shared = [edge.intersection(g).area for _, g in pieces]
+                    target = int(np.argmax(shared))
+                    pieces[target][1] = pieces[target][1].union(fragment)
+            pieces = [[k, drop_slivers(g)] for k, g in pieces]
+            pieces = self._merge_small_pieces(pieces, part.geometry.area)
+
+            for k, piece in pieces:
+                row = part.to_dict()
+                row["geometry"] = piece
+                row["cracked_to_catchment_id"] = ids[k - 1] if k > 0 else None
+                row["crack_method"] = "terrain"
+                out_rows.append(row)
+
+        pieces = gpd.GeoDataFrame(out_rows, geometry="geometry",
+                                  crs=cfg.work_crs)
+
+        # Renumber per parent by area, largest first.
+        pieces["part_area_km2"] = pieces.geometry.area / 1e6
+        pieces = pieces.sort_values(["parent_catchment_id", "part_area_km2"],
+                                    ascending=[True, False])
+        pieces["part_index"] = pieces.groupby(
+            "parent_catchment_id").cumcount() + 1
+        pieces["n_parts"] = pieces.groupby(
+            "parent_catchment_id")["part_index"].transform("max")
+        width = pieces["n_parts"].map(lambda n: max(2, len(str(n))))
+        pieces["part_id"] = [
+            f"{p}_{i:0{wd}d}" for p, i, wd in zip(
+                pieces["parent_catchment_id"], pieces["part_index"], width)]
+        return pieces.reset_index(drop=True)
+
+    def _merge_small_pieces(
+        self,
+        pieces: list[list[Any]],
+        part_area: float,
+    ) -> list[list[Any]]:
+        """Merges small pieces into a neighbor.
+
+        A piece is small if under ``terrain_crack_min_m2`` or under
+        ``terrain_crack_min_share`` of its part.
+
+        Each small piece joins the piece it shares the longest boundary
+        with (the largest piece if it touches none), keeping that piece's
+        receiver.
+        """
+        minimum = max(self.config.terrain_crack_min_m2,
+                      self.config.terrain_crack_min_share * part_area)
+        pieces = sorted(pieces, key=lambda p: p[1].area, reverse=True)
+        while len(pieces) > 1:
+            small = [j for j, (_, g) in enumerate(pieces) if g.area < minimum]
+            if not small:
+                break
+            j = small[-1]
+            _, geometry = pieces.pop(j)
+            shared = [geometry.boundary.intersection(g.boundary).length
+                      for _, g in pieces]
+            target = int(np.argmax(shared)) if max(shared) > 0 else 0
+            pieces[target][1] = pieces[target][1].union(geometry)
+        return pieces
 
     def _record_trace_contributors(self) -> None:
         """Finds the catchments (and ditch parts) each repair path crosses.
@@ -1453,6 +1778,11 @@ class NaturalNetworkBuilder:
 
         self._trace_catchment_paths(catchments)
 
+        # Terrain cracking needs final HUC routing (to know which
+        # catchments are valid receivers); contributors then use the pieces.
+        self.ditch_parts = self._terrain_crack(catchments)
+        self._record_trace_contributors()
+
         contributors = getattr(self, "trace_contributors", {})
         part_contributors = getattr(self, "trace_contributor_parts", {})
         catchments["trace_contributor_ids"] = [
@@ -1785,7 +2115,12 @@ class NaturalNetworkBuilder:
         if parts is None or parts.empty:
             return {"cracked_ditch_catchments": 0, "cracked_ditch_parts": 0,
                     "cracked_multipart_ditches": 0}
+        method = parts.get("crack_method", pd.Series(dtype=str))
         return {
+            "terrain_cracked_pieces": int((method == "terrain").sum()),
+            "pieces_with_cracked_routing": int(
+                parts.get("cracked_to_catchment_id",
+                          pd.Series(dtype=str)).notna().sum()),
             "cracked_ditch_catchments": int(
                 parts["parent_catchment_id"].nunique()),
             "cracked_ditch_parts": int(len(parts)),
@@ -1895,18 +2230,14 @@ def main() -> None:
         gpkg_name="nhdhr.gpkg",
         # Unburned DEM-derived D8 recommended (see module docstring).
         flow_direction=(
-            Path(
-                r"C:\Users\CND367\Documents\PRMS\shapefiles"
-            ),
-            "Gallatin_10mDEM_FlowDir.tif",
-        ),
+            Path(r"C:\Users\CND367\Documents\PRMS\rasters"),
+            "Gallatin_10mflowdir.tif"),
         flow_direction_encoding="esri",
         methods=("passthrough", "dem_trace", "extension"),
         drop_divergence_branches=True,
         remove_artificial=True,
         remove_canal_fed=True,
         preserve_ditch_routing=True,
-        crack_ditches=True
     )
 
     report = NaturalNetworkBuilder(config).run()

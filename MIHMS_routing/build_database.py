@@ -38,16 +38,30 @@ never touch the GeoPackage:
         catchment_id and the polygon as WKB (``include_geometry``), in
         ``work_crs`` (recorded in metadata). Optionally simplified to keep
         statewide databases small.
+    huc12_closure_outline
+        One row per HUC12: the dissolved outline of the HUC12 and everything
+        upstream of it in WBD, with ``n_hucs`` (``include_closure_outlines``).
+        get_watershed draws the whole-HUC12 part of a large watershed from
+        a few of these instead of dissolving many outlines per request.
     huc12_outline
-        One row per HUC12: the dissolved outline of all its catchments
+        One row per HUC12: the dissolved outline of its catchments, leaving
+        out fully terrain-cracked ditch catchments but including the ditch
+        pieces whose cracked routing drains into the HUC12 (they enter
+        watersheds piece by piece; metadata
+        ``outlines_exclude_cracked_ditches``)
         (``include_geometry``). get_watershed uses it for HUC12s taken whole,
         instead of dissolving their catchments on every query. Built from
         catchments, not WBD polygons, so it fits catchment edges exactly.
     ditch_parts, ditch_part_geometry
+        Pieces are read as the domain builder wrote them (consolidated by
+        Route_Orphans.py); the database does not modify them.
         One row per polygon part of each ditch catchment, from the refactor
         step's ``cracked_ditches`` layer (``include_ditch_parts``). Parts
         are geometry only (routing stays on the parent); each carries its
-        parent's ID, HUC12, routing status, and artificial flags, so the
+        parent's ID, HUC12, routing status, and artificial flags, plus its
+        terrain receiver (``cracked_to_catchment_id``, the "cracked
+        routing") and ``crack_method`` when the refactor step terrain
+        cracked it, so the
         canal fill and trace contributors in get_watershed.py can use the
         pieces instead of whole ditch catchments. Skipped with a note if the
         layer is absent.
@@ -55,11 +69,8 @@ never touch the GeoPackage:
         Build time, sources, CRS, and counts.
 
 The database, its QA files (``database_qa``), and optional Parquet tables
-are written to ``db_dir``, which can be anywhere; the GeoPackage is only
-read (and, with ``update_catchment_layer``, updated in place).
-
-The HUC12 fields are also written back to the GeoPackage catchment layer
-(``update_catchment_layer``) so they show on the map.
+are written to ``db_dir``, which can be anywhere. The GeoPackage is only
+read: the database builder never modifies the domain.
 
 Catchment routing (to_catchment_id) forms a forest: each catchment has at
 most one downstream catchment, and roots are the domain outlet and retained
@@ -75,8 +86,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Shared helpers (PROJ setup, pyogrio writer, TOML writer, column helpers).
-from utils import lower_columns, write_layer, write_toml
+# Shared helpers (PROJ setup, TOML writer, column helpers).
+from utils import lower_columns, write_toml
 
 import geopandas as gpd
 import numpy as np
@@ -106,10 +117,12 @@ class DatabaseConfig:
         ditch_parts_layer: Refactor layer with cracked ditch parts.
         include_ditch_parts: Add ``ditch_parts`` and
             ``ditch_part_geometry`` when that layer exists.
-        update_catchment_layer: Write the HUC12 fields back to
-            ``catchment_layer`` in the GeoPackage.
         include_geometry: Store catchment polygons in the database so
             watershed outlines can be built from it alone.
+        include_closure_outlines: Also store each HUC12's dissolved upstream
+            outline (the HUC12 plus everything above it in WBD), so
+            get_watershed can draw large watersheds from a few stored
+            polygons. Needs ``include_geometry``.
         simplify_m: Simplification tolerance (meters) for stored polygons;
             0 keeps full detail. A few meters shrinks a statewide database
             substantially with no visible change at map scale.
@@ -128,8 +141,8 @@ class DatabaseConfig:
         work_crs: str = "EPSG:5070",
         ditch_parts_layer: str = "cracked_ditches",
         include_ditch_parts: bool = True,
-        update_catchment_layer: bool = True,
         include_geometry: bool = True,
+        include_closure_outlines: bool = True,
         simplify_m: float = 0.0,
         write_parquet: bool = False,
     ) -> None:
@@ -148,8 +161,9 @@ class DatabaseConfig:
         self.work_crs = str(work_crs)
         self.ditch_parts_layer = str(ditch_parts_layer)
         self.include_ditch_parts = bool(include_ditch_parts)
-        self.update_catchment_layer = bool(update_catchment_layer)
         self.include_geometry = bool(include_geometry)
+        self.include_closure_outlines = (bool(include_closure_outlines)
+                                         and self.include_geometry)
         self.simplify_m = float(simplify_m)
         self.write_parquet = bool(write_parquet)
 
@@ -181,11 +195,26 @@ class DatabaseConfig:
             "work_crs": self.work_crs,
             "ditch_parts_layer": self.ditch_parts_layer,
             "include_ditch_parts": self.include_ditch_parts,
-            "update_catchment_layer": self.update_catchment_layer,
             "include_geometry": self.include_geometry,
+            "include_closure_outlines": self.include_closure_outlines,
             "simplify_m": self.simplify_m,
             "write_parquet": self.write_parquet,
         }
+
+
+def cracked_parents(parts: Any) -> set[str]:
+    """Ditch catchments whose every piece has terrain cracked routing.
+
+    get_watershed adds these piece by piece (by cracked routing) rather
+    than whole, so whole-HUC12 outlines leave them out. Must match the rule
+    in get_watershed.
+    """
+    if parts is None or len(parts) == 0 or (
+            "cracked_to_catchment_id" not in parts.columns):
+        return set()
+    routed = parts.groupby("parent_catchment_id")[
+        "cracked_to_catchment_id"].apply(lambda v: v.notna().all())
+    return set(routed.index[routed].astype(str))
 
 
 # =============================================================================
@@ -231,6 +260,11 @@ class DatabaseBuilder:
         report = self._report(catchments, huc_table, links)
         parts = self._ditch_parts(catchments)
         report["ditch_parts"] = int(len(parts)) if parts is not None else 0
+        if parts is not None and "cracked_to_catchment_id" in parts.columns:
+            routed = parts["cracked_to_catchment_id"].notna()
+            report["ditch_parts_with_cracked_routing"] = int(routed.sum())
+            report["ditch_part_area_with_cracked_routing_km2"] = round(
+                float(parts.loc[routed, "part_area_km2"].sum()), 3)
         self._write(catchments, segment_table, huc_table, links, report,
                     parts)
         return report
@@ -506,58 +540,61 @@ class DatabaseBuilder:
         })
         return huc_table, links
 
-    def _write_back(self, catchments: gpd.GeoDataFrame) -> None:
-        """Writes the HUC12 fields back to the GeoPackage catchment layer.
+    def _closure_outlines(
+        self,
+        outlines: dict[str, Any],
+        hucs: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Dissolved outline of each HUC12 plus everything upstream of it.
 
-        Optional and last: the database is already complete, so a failure
-        here (for example the layer open in ArcGIS Pro or QGIS) is reported
-        as a warning rather than failing the build.
+        Built upstream-first through WBD ToHUC: a HUC12's closure is the
+        union of its own outline and the closures directly upstream, so no
+        HUC12 is dissolved twice. Uses the same links as get_watershed
+        (ToHUC within the domain, self-links dropped). If WBD contains a
+        loop, closures are built per HUC12 by search instead.
+
+        Returns:
+            One row per HUC12: huc12, n_hucs (HUC12s in the closure),
+            area_km2, and the outline as WKB.
         """
-        cfg = self.config
-        problem = self._layer_conflict()
-        if problem:
-            tqdm.write(f"WARNING: {problem} The database is complete; the "
-                       f"HUC12 fields were not written back to "
-                       f"{cfg.catchment_layer}.")
-            return
-        try:
-            layer = catchments.reset_index(drop=True)
-            write_layer(gpd.GeoDataFrame(layer, crs=cfg.work_crs),
-                        cfg.gpkg_path, cfg.catchment_layer)
-        except Exception as error:  # noqa: BLE001 - optional step
-            tqdm.write(
-                f"WARNING: could not write the HUC12 fields back to "
-                f"{cfg.catchment_layer} in {cfg.gpkg_name} "
-                f"({type(error).__name__}). The database is complete. Most "
-                "often the layer is open in ArcGIS Pro or QGIS: close it "
-                "(or remove it from the map) and rerun, or set "
-                "update_catchment_layer=False."
-            )
+        import networkx as nx
+        import shapely
 
-    def _layer_conflict(self) -> str | None:
-        """Explains a table/layer mismatch that would block the write.
+        known = set(outlines)
+        graph = nx.DiGraph()
+        graph.add_nodes_from(known)
+        for huc, to_huc in zip(hucs["huc12"], hucs.get("wbd_tohuc",
+                                                      pd.Series(dtype=str))):
+            if isinstance(to_huc, str) and to_huc in known and to_huc != huc:
+                graph.add_edge(huc, to_huc)
 
-        GeoPackage tables are matched case-insensitively by SQLite but
-        layers case-sensitively by GDAL; a table saved under another case
-        (for example by ArcGIS) blocks a replace.
-        """
-        cfg = self.config
-        import sqlite3 as _sqlite3
-        layers = {name for name, _ in pyogrio.list_layers(cfg.gpkg_path)}
-        with _sqlite3.connect(cfg.gpkg_path) as gpkg:
-            tables = [r[0] for r in gpkg.execute(
-                "SELECT name FROM sqlite_master WHERE type IN "
-                "('table', 'view') AND lower(name) = lower(?)",
-                (cfg.catchment_layer,))]
-        for table in tables:
-            if table != cfg.catchment_layer and table in layers:
-                return (f"the GeoPackage has a layer named '{table}', which "
-                        f"differs from '{cfg.catchment_layer}' only by case.")
-            if table not in layers:
-                return (f"the GeoPackage has a table '{table}' that GDAL does "
-                        "not list as a layer (often left by an interrupted "
-                        "write or created by another program).")
-        return None
+        rows = []
+        if nx.is_directed_acyclic_graph(graph):
+            shape: dict[str, Any] = {}
+            count: dict[str, int] = {}
+            for huc in tqdm(list(nx.topological_sort(graph)),
+                            desc="HUC12 closure outlines", unit="huc12"):
+                parents = list(graph.predecessors(huc))
+                shape[huc] = shapely.union_all(
+                    [outlines[huc]] + [shape[p] for p in parents])
+                count[huc] = 1 + sum(count[p] for p in parents)
+            items = shape.items()
+        else:
+            tqdm.write("WARNING: WBD ToHUC has a loop; closure outlines are "
+                       "built per HUC12 (slower).")
+            shape, count = {}, {}
+            for huc in tqdm(sorted(known), desc="HUC12 closure outlines",
+                            unit="huc12"):
+                members = nx.ancestors(graph, huc) | {huc}
+                shape[huc] = shapely.union_all([outlines[h] for h in members])
+                count[huc] = len(members)
+            items = shape.items()
+
+        for huc, geometry in items:
+            rows.append({"huc12": huc, "n_hucs": int(count[huc]),
+                         "area_km2": float(geometry.area / 1e6),
+                         "wkb": geometry.wkb})
+        return pd.DataFrame(rows)
 
     # ------------------------------------------------------------------
     # Ditch parts
@@ -694,7 +731,7 @@ class DatabaseBuilder:
         report: dict[str, Any],
         parts: gpd.GeoDataFrame | None = None,
     ) -> None:
-        """Writes SQLite (and optional Parquet), QA, and the layer update."""
+        """Writes SQLite (and optional Parquet) and the QA files."""
         cfg = self.config
         cfg.qa_dir.mkdir(parents=True, exist_ok=True)
 
@@ -729,16 +766,60 @@ class DatabaseBuilder:
 
             if cfg.include_geometry:
                 import shapely
+                # Outlines leave out ditch catchments that are fully terrain
+                # cracked: get_watershed takes those piece by piece through
+                # cracked routing, so the stored outlines must not contain
+                # the whole strips.
+                cracked = cracked_parents(parts)
+                outline_catchments = catchments[
+                    ~catchments.index.isin(cracked)]
+                report["outlines_exclude_cracked_ditches"] = True
+                report["cracked_ditch_parents"] = int(len(cracked))
+                # Pieces of cracked ditches whose receiver is in a HUC12
+                # are always included when that HUC12 is whole, so they are
+                # folded into its outline (sinks excluded, as in queries).
+                piece_shapes: dict[str, list[Any]] = {}
+                if cracked and parts is not None:
+                    huc_of = catchments["huc12"].to_dict()
+                    sinkish = parts.get("routing_status", pd.Series(
+                        "", index=parts.index)).isin(
+                        ("sink_retained", "routed_to_sink"))
+                    usable = parts[parts["parent_catchment_id"].isin(cracked)
+                                   & parts["cracked_to_catchment_id"].notna()
+                                   & ~sinkish]
+                    pgeoms = usable.geometry
+                    if cfg.simplify_m > 0:
+                        pgeoms = pgeoms.simplify(cfg.simplify_m,
+                                                 preserve_topology=True)
+                    for to, geom in zip(usable["cracked_to_catchment_id"],
+                                        pgeoms.values):
+                        huc = huc_of.get(str(to))
+                        if huc:
+                            piece_shapes.setdefault(huc, []).append(geom)
+                report["outline_pieces_folded"] = int(
+                    sum(len(v) for v in piece_shapes.values()))
                 outline = []
-                for huc, group in tqdm(catchments.groupby("huc12"),
+                for huc, group in tqdm(outline_catchments.groupby("huc12"),
                                        desc="HUC12 outlines", unit="huc12"):
-                    shape = shapely.union_all(shapes.loc[group.index].values)
+                    shape = shapely.union_all(
+                        list(shapes.loc[group.index].values)
+                        + piece_shapes.get(huc, []))
                     outline.append({"huc12": huc,
                                     "area_km2": float(shape.area / 1e6),
                                     "wkb": shape.wkb})
                 pd.DataFrame(outline).to_sql("huc12_outline", db, index=False)
                 db.execute("CREATE UNIQUE INDEX ix_ho_huc ON "
                            "huc12_outline(huc12)")
+
+                if cfg.include_closure_outlines:
+                    closures = self._closure_outlines(
+                        {row["huc12"]: shapely.from_wkb(row["wkb"])
+                         for row in outline}, hucs)
+                    closures.to_sql("huc12_closure_outline", db,
+                                    index=False)
+                    db.execute("CREATE UNIQUE INDEX ix_hco_huc ON "
+                               "huc12_closure_outline(huc12)")
+                    report["huc12_closure_outlines"] = int(len(closures))
 
             if parts is not None:
                 attributes = pd.DataFrame(parts.drop(columns="geometry"))
@@ -759,6 +840,10 @@ class DatabaseBuilder:
                     "CREATE INDEX ix_dp_parent ON "
                     "ditch_parts(parent_catchment_id)",
                     "CREATE INDEX ix_dp_huc ON ditch_parts(huc12)",
+                    *(["CREATE INDEX ix_dp_to ON "
+                       "ditch_parts(cracked_to_catchment_id)"]
+                      if "cracked_to_catchment_id" in attributes.columns
+                      else []),
                     "CREATE UNIQUE INDEX ix_dpg_id ON "
                     "ditch_part_geometry(part_id)",
                 ):
@@ -797,9 +882,6 @@ class DatabaseBuilder:
                                      index=False)
             except ImportError:
                 tqdm.write("Parquet skipped: install pyarrow to enable it.")
-
-        if cfg.update_catchment_layer:
-            self._write_back(catchments)
 
         (cfg.qa_dir / "database_qa.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"

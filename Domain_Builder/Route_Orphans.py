@@ -109,6 +109,214 @@ UNREACHED = 0
 # =============================================================================
 
 
+def drop_slivers(
+    geometry: Any,
+    min_area_m2: float = 1.0,
+    min_width_m: float = 0.5,
+) -> Any:
+    """Removes hairline polygon fragments.
+
+    Clipping raster-derived pieces leaves hairline fragments (near zero
+    width) along shared edges; they add no area but draw as stray lines.
+    A fragment is dropped if smaller than ``min_area_m2`` or thinner than
+    ``min_width_m`` on average (2 x area / perimeter). The largest fragment
+    is always kept.
+    """
+    import shapely
+    parts = [g for g in getattr(geometry, "geoms", [geometry])
+             if g.geom_type in ("Polygon", "MultiPolygon")]
+    if not parts:
+        return geometry
+    keep = [g for g in parts if g.area >= min_area_m2
+            and 2.0 * g.area / max(g.length, 1e-9) >= min_width_m]
+    if not keep:
+        keep = [max(parts, key=lambda g: g.area)]
+    return shapely.union_all(keep) if len(keep) > 1 else keep[0]
+
+
+def merge_pieces(
+    parts: Any,
+    to_catchment: dict[str, str],
+    max_hops: int = 3,
+    min_area_km2: float = 0.10,
+) -> tuple[Any, dict[str, str]]:
+    """Consolidates terrain-cracked ditch pieces.
+
+    Two passes over touching pieces of the same ditch catchment:
+
+    1. Routing equivalence: merge when the receivers are the same, or one
+       drains into the other within ``max_hops`` catchments (0 = same
+       receiver only). The merged piece keeps the downstream receiver, so
+       it only differs from the fine pieces for a query placed between
+       the two receivers.
+    2. Size: pieces under ``min_area_km2`` join the touching piece they
+       share the most boundary with, keeping its receiver.
+
+    Merged pieces keep the ID of their largest member and list the IDs
+    they absorbed in ``merged_from``.
+
+    Returns:
+        The consolidated pieces and a map from every original piece ID to
+        its surviving ID.
+    """
+    import shapely
+    from collections import defaultdict
+
+    ids = parts["part_id"].astype(str).tolist()
+    area = dict(zip(ids, parts.geometry.area / 1e6))
+    receiver = dict(zip(ids, parts["cracked_to_catchment_id"]))
+
+    # Touching pieces of the same parent, with shared-edge strength.
+    shared: dict[str, dict[str, float]] = defaultdict(dict)
+    for _, group in parts.groupby("parent_catchment_id"):
+        if len(group) < 2:
+            continue
+        geoms = group.geometry.values
+        gids = group["part_id"].astype(str).to_numpy()
+        tree = shapely.STRtree(geoms)
+        left, right = tree.query(geoms, predicate="dwithin", distance=0.5)
+        for a, b in zip(left, right):
+            if a < b:
+                edge = shapely.intersection(
+                    shapely.buffer(geoms[a], 0.5),
+                    shapely.buffer(geoms[b], 0.5)).area
+                shared[gids[a]][gids[b]] = edge
+                shared[gids[b]][gids[a]] = edge
+
+    root = {i: i for i in ids}
+    rec = dict(receiver)
+    size = dict(area)
+
+    def find(x: str) -> str:
+        while root[x] != x:
+            root[x] = root[root[x]]
+            x = root[x]
+        return x
+
+    def drains_into(x: Any, y: Any) -> bool:
+        node = x
+        for _ in range(max_hops):
+            node = to_catchment.get(node)
+            if node is None:
+                return False
+            if node == y:
+                return True
+        return False
+
+    def join(keep: str, drop: str) -> None:
+        root[drop] = keep
+        size[keep] += size[drop]
+
+    # Pass 1: routing equivalence.
+    for a in ids:
+        for b in shared.get(a, {}):
+            ra, rb = find(a), find(b)
+            if ra == rb:
+                continue
+            x, y = rec[ra], rec[rb]
+            if not (isinstance(x, str) and isinstance(y, str)):
+                continue
+            if x == y or drains_into(x, y):
+                join(rb, ra)        # keep the downstream receiver (y)
+            elif drains_into(y, x):
+                join(ra, rb)
+
+    # Pass 2: size.
+    if min_area_km2 > 0:
+        for a in sorted(ids, key=lambda i: area[i]):
+            ra = find(a)
+            if size[ra] >= min_area_km2:
+                continue
+            best, best_edge = None, 0.0
+            for b, edge in shared.get(a, {}).items():
+                rb = find(b)
+                if rb != ra and edge > best_edge:
+                    best, best_edge = rb, edge
+            if best is not None:
+                join(best, ra)
+
+    groups: dict[str, list[str]] = defaultdict(list)
+    for i in ids:
+        groups[find(i)].append(i)
+
+    by_id = parts.set_index(parts["part_id"].astype(str))
+    rows, mapping = [], {}
+    for r, members in groups.items():
+        keep = max(members, key=lambda i: area[i])
+        row = by_id.loc[keep].to_dict()
+        row["part_id"] = keep
+        row["geometry"] = drop_slivers(
+            by_id.loc[members[0], "geometry"] if len(members) == 1 else
+            shapely.union_all(by_id.loc[members, "geometry"].values))
+        row["cracked_to_catchment_id"] = rec[r]
+        row["merged_from"] = ",".join(sorted(m for m in members
+                                             if m != keep))
+        rows.append(row)
+        for m in members:
+            mapping[m] = keep
+
+    import geopandas as gpd
+    out = gpd.GeoDataFrame(rows, geometry="geometry", crs=parts.crs)
+    out["part_area_km2"] = out.geometry.area / 1e6
+    out["n_parts"] = out.groupby("parent_catchment_id")[
+        "part_id"].transform("size")
+    return out.reset_index(drop=True), mapping
+
+
+def despeckle_pieces(pieces: Any, min_island_m2: float = 5000.0) -> Any:
+    """Moves small detached fragments of a piece into a touching sibling.
+
+    Terrain cracking on flat ground leaves single cells (D8 speckle) that
+    trace to a different receiver than their neighbors, so a piece can own
+    scattered islands embedded in its siblings. Each fragment of a piece
+    that is not its largest and is under ``min_island_m2`` joins the sibling
+    piece (same parent ditch) it shares the most boundary with, taking that
+    piece's receiver. Fragments touching no sibling stay where they are.
+    """
+    import shapely
+
+    pieces = pieces.copy()
+    geoms = dict(zip(pieces["part_id"], pieces.geometry))
+    family: dict[str, list[str]] = {}
+    for pid, parent in zip(pieces["part_id"], pieces["parent_catchment_id"]):
+        family.setdefault(parent, []).append(pid)
+
+    for parent, members in family.items():
+        if len(members) < 2:
+            continue
+        moves: dict[str, list[Any]] = {m: [] for m in members}
+        for pid in members:
+            fragments = list(getattr(geoms[pid], "geoms", [geoms[pid]]))
+            if len(fragments) < 2:
+                continue
+            biggest = max(fragments, key=lambda g: g.area)
+            keep = []
+            for fragment in fragments:
+                if fragment is biggest or fragment.area >= min_island_m2:
+                    keep.append(fragment)
+                    continue
+                edge = fragment.buffer(0.5)
+                best, best_shared = None, 0.0
+                for other in members:
+                    if other == pid:
+                        continue
+                    shared = edge.intersection(geoms[other]).area
+                    if shared > best_shared:
+                        best, best_shared = other, shared
+                if best is None:
+                    keep.append(fragment)
+                else:
+                    moves[best].append(fragment)
+            geoms[pid] = shapely.union_all(keep)
+        for target, fragments in moves.items():
+            if fragments:
+                geoms[target] = shapely.union_all([geoms[target], *fragments])
+
+    pieces["geometry"] = [geoms[p] for p in pieces["part_id"]]
+    pieces["part_area_km2"] = pieces.geometry.area / 1e6
+    return pieces
+
+
 class OrphanConfig:
     """Stores orphan-routing settings.
 
@@ -130,6 +338,20 @@ class OrphanConfig:
         work_crs: Projected CRS for areas and adjacency.
         write_label_raster: Also write the drains-to labels for orphan cells
             as a GeoTIFF for review.
+        consolidate_ditch_pieces: Merge the refactor step's terrain-cracked
+            ditch pieces into drainage units using the final catchment
+            routing (see ``merge_pieces``), writing them back as
+            ``ditch_piece_layer`` (fine pieces kept as ``<layer>_fine``)
+            and rewriting trace-contributor piece IDs.
+        merge_equivalent_pieces: Merge touching pieces of the same ditch
+            when one receiver drains into the other within this many
+            catchments (0 = same receiver only).
+        min_piece_area_ha: Then merge pieces smaller than this into the
+            touching piece they share the most boundary with (0 = off).
+        min_island_m2: After merging, detached fragments of a piece under
+            this area join the sibling piece they touch most (removes D8
+            speckle on flat ground; 0 = off).
+        ditch_piece_layer: Ditch piece layer written by the refactor step.
     """
 
     def __init__(
@@ -146,6 +368,11 @@ class OrphanConfig:
         max_trace_m: float = 20000.0,
         work_crs: str = "EPSG:5070",
         write_label_raster: bool = False,
+        consolidate_ditch_pieces: bool = True,
+        merge_equivalent_pieces: int = 3,
+        min_piece_area_ha: float = 10.0,
+        min_island_m2: float = 5000.0,
+        ditch_piece_layer: str = "cracked_ditches",
     ) -> None:
         """Initializes and validates orphan-routing settings."""
         self.data_dir = Path(data_dir)
@@ -191,6 +418,11 @@ class OrphanConfig:
         self.max_trace_m = float(max_trace_m)
         self.work_crs = str(work_crs)
         self.write_label_raster = bool(write_label_raster)
+        self.consolidate_ditch_pieces = bool(consolidate_ditch_pieces)
+        self.merge_equivalent_pieces = int(merge_equivalent_pieces)
+        self.min_piece_area_ha = float(min_piece_area_ha)
+        self.min_island_m2 = float(min_island_m2)
+        self.ditch_piece_layer = str(ditch_piece_layer)
 
     @property
     def gpkg_path(self) -> Path:
@@ -233,6 +465,11 @@ class OrphanConfig:
             "max_trace_m": self.max_trace_m,
             "work_crs": self.work_crs,
             "write_label_raster": self.write_label_raster,
+            "consolidate_ditch_pieces": self.consolidate_ditch_pieces,
+            "merge_equivalent_pieces": self.merge_equivalent_pieces,
+            "min_piece_area_ha": self.min_piece_area_ha,
+            "min_island_m2": self.min_island_m2,
+            "ditch_piece_layer": self.ditch_piece_layer,
         }
 
 
@@ -271,8 +508,11 @@ class OrphanRouter:
         self._assign(labels)
         self._fallback_adjacent()
         self._finalize_fields()
+        self._pieces = self._consolidate_pieces()
 
         report = self._report()
+        if self._pieces is not None:
+            report.update(self._pieces["report"])
         self._write(report, labels)
         return report
 
@@ -843,6 +1083,73 @@ class OrphanRouter:
         orphans = cat.index[cat["is_orphan"]]
         return max((walk(n) for n in orphans), default=0)
 
+    def _consolidate_pieces(self) -> dict[str, Any] | None:
+        """Merges terrain-cracked ditch pieces using the final routing.
+
+        Always merges from the refactor step's fine pieces: a layer without
+        ``merged_from`` is fresh from the refactor (and is saved as the
+        fine copy); otherwise the fine copy is used, so reruns do not merge
+        twice. Trace-contributor piece IDs in the catchments are rewritten
+        to the merged IDs.
+        """
+        cfg = self.config
+        if not cfg.consolidate_ditch_pieces:
+            return None
+        layers = {name for name, _ in pyogrio.list_layers(cfg.gpkg_path)}
+        if cfg.ditch_piece_layer not in layers:
+            return None
+        pieces = lower_columns(gpd.read_file(
+            cfg.gpkg_path, layer=cfg.ditch_piece_layer)).to_crs(cfg.work_crs)
+        fine_layer = f"{cfg.ditch_piece_layer}_fine"
+        if "merged_from" in pieces.columns:
+            if fine_layer not in layers:
+                tqdm.write(f"{cfg.ditch_piece_layer} is already merged and "
+                           f"{fine_layer} is missing; leaving pieces as is.")
+                return None
+            pieces = lower_columns(gpd.read_file(
+                cfg.gpkg_path, layer=fine_layer)).to_crs(cfg.work_crs)
+        if pieces.empty or "cracked_to_catchment_id" not in pieces.columns:
+            return None
+
+        pieces["part_id"] = pieces["part_id"].astype(str)
+        pieces["parent_catchment_id"] = pieces[
+            "parent_catchment_id"].astype(str)
+        cat = self.catchments
+        to = {str(k): str(v) for k, v in cat["to_catchment_id"].items()
+              if isinstance(v, str) and v}
+        merged, mapping = merge_pieces(
+            pieces, to, cfg.merge_equivalent_pieces,
+            cfg.min_piece_area_ha / 100.0)
+        if cfg.min_island_m2 > 0:
+            merged = despeckle_pieces(merged, cfg.min_island_m2)
+
+        column = "trace_contributor_part_ids"
+        if column in cat.columns:
+            def remap(text: Any) -> Any:
+                if not isinstance(text, str) or not text:
+                    return text
+                return ",".join(sorted({mapping.get(i, i)
+                                        for i in text.split(",") if i}))
+            cat[column] = cat[column].map(remap)
+            if "n_trace_contributor_parts" in cat.columns:
+                cat["n_trace_contributor_parts"] = cat[column].map(
+                    lambda t: len(t.split(",")) if isinstance(t, str) and t
+                    else 0)
+
+        tqdm.write(f"Ditch pieces: {len(pieces)} -> {len(merged)} after "
+                   "merging")
+        return {
+            "fine": gpd.GeoDataFrame(pieces, geometry="geometry",
+                                     crs=cfg.work_crs),
+            "merged": merged,
+            "report": {
+                "ditch_pieces_fine": int(len(pieces)),
+                "ditch_pieces_merged": int(len(merged)),
+                "ditch_pieces_under_10ha_pct": round(
+                    100.0 * float((merged["part_area_km2"] < 0.1).mean()), 1),
+            },
+        }
+
     def _write(self, report: dict[str, Any], labels: dict[str, Any]) -> None:
         """Writes domain layers, assignments, QA, and snapshot."""
         cfg = self.config
@@ -872,6 +1179,12 @@ class OrphanRouter:
                           ("domain_hrus", domain_hrus)):
             write_layer(gpd.GeoDataFrame(gdf, crs=cfg.work_crs),
                         cfg.gpkg_path, name)
+
+        if self._pieces is not None:
+            write_layer(self._pieces["fine"], cfg.gpkg_path,
+                        f"{cfg.ditch_piece_layer}_fine")
+            write_layer(self._pieces["merged"], cfg.gpkg_path,
+                        cfg.ditch_piece_layer)
 
         assigned = domain_catchments[
             domain_catchments["pending_status"].isin(cfg.orphan_statuses)
@@ -924,7 +1237,7 @@ class OrphanRouter:
 
 def main() -> None:
     """Routes Gallatin orphan catchments with a 1 m sink buffer."""
-    shapefiles = Path(r"C:\Users\CND367\Documents\PRMS\shapefiles")
+    rasters = Path(r"C:\Users\CND367\Documents\PRMS\rasters")
 
     config = OrphanConfig(
         data_dir=Path(
@@ -932,10 +1245,10 @@ def main() -> None:
             r"\PRMS_Gallatin\Domain_Builder\Logan"
         ),
         gpkg_name="nhdhr.gpkg",
-        flow_direction=(shapefiles, "Gallatin_10mDEM_FlowDir.tif"),
+        flow_direction=(rasters, "Gallatin_10m_flowdir.tif"),
         flow_direction_encoding="esri",
         # Unconditioned (not filled or breached) DEM for the sink test.
-        dem=(shapefiles, "Gallatin_10mDEM.tif"),
+        dem=(rasters, "Gallatin_10mDEM.tif"),
         sink_elevation_buffer_m=1.0,
         write_label_raster=True,
     )
@@ -946,3 +1259,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

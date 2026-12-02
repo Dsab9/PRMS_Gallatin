@@ -25,6 +25,10 @@ watershed is assembled in three steps:
        continue upstream of them. HUC12s taken whole include every
        catchment in them, canals included (``whole_huc12_includes_ditches``,
        default on), so trusting a HUC12 boundary leaves no canal holes.
+       Ditch catchments that are fully terrain cracked are the exception:
+       they enter piece by piece through cracked routing (step 3), so only
+       the pieces that drain into the watershed are included, wherever
+       they sit.
 
     2. Trace contributors (``add_trace_contributors``). When the refactor
        step reconnected a natural reach across canals, it recorded the
@@ -32,9 +36,20 @@ watershed is assembled in three steps:
        receiving catchment. For receivers in the watershed, those are
        added. Sinks are never added; with
        ``trace_contributors_exclude_ditches`` neither are whole ditch
-       catchments (ditch parts always are).
+       catchments (ditch parts always are). With
+       ``trace_contributor_upstream="divergence"`` (default), divergence
+       (braid) catchments routing into a contributor are added too,
+       following only divergence catchments upstream.
 
-    3. Canal fill (``fill_canals``). For each HUC12 walked catchment by
+    3. Cracked routing (``use_cracked_routing``). Terrain-cracked ditch
+       pieces record the first non-ditch catchment their cells drain to
+       (``cracked_to_catchment_id``, from the refactor step). Every piece
+       whose receiver is in the watershed is added (not sinks, and not if
+       its parent is already in whole). A table lookup, no geometry. It
+       runs again after the canal fill, for pieces draining into catchments
+       the fill added.
+
+    4. Canal fill (``fill_canals``). For each HUC12 walked catchment by
        catchment, and its WBD neighbors not taken whole, the footprint is
        the outline of the watershed's catchments and parts in that HUC12
        and HUC12s within ``fill_context_steps`` WBD links (default 2),
@@ -45,18 +60,24 @@ watershed is assembled in three steps:
        belong to their own networks and are never added by geometry. A
        non-sink candidate in that HUC12 with at least ``fill_min_inside``
        (default 0.45) of its area inside the footprint is added; with ditch
-       parts in use, ditch catchments are tested part by part. One pass, so the boundary
+       parts in use, ditch catchments are tested part by part. By default
+       only the selected flowline's HUC12 is checked (``fill_scope``), and
+       pieces with cracked routing are skipped
+       (``fill_respects_cracked_routing``); the terrain already placed them. One pass, so the boundary
        cannot creep outward. HUC12s taken whole are not checked.
 
 Speed: when the database has the ``huc12_outline`` table (each HUC12's
 dissolved catchment outline, from Build_Database.py), HUC12s taken whole use
 their stored outline in the watershed outline and the canal-fill footprint,
-so only the walked catchments are dissolved at query time. Without it,
-catchments are dissolved as before.
+so only the walked catchments are dissolved at query time. With the
+``huc12_closure_outline`` table (each HUC12's dissolved upstream outline),
+the whole-HUC12 part of a large watershed is a few stored polygons. Without
+these tables, catchments are dissolved as before.
 
 Ditch parts (``use_ditch_parts``): when the database has the ``ditch_parts``
 table (cracked ditch catchments, one row per polygon part), steps 2 and 3
-use parts instead of whole ditch catchments. Parts count in the area and
+use parts instead of whole ditch catchments, and step 3 adds
+them by cracked routing. Parts count in the area and
 appear in the GeoJSON with their parent's ID; a part is skipped if its
 parent is already in the watershed whole.
 
@@ -139,12 +160,21 @@ class WatershedConfig:
         whole_huc12_includes_ditches: HUC12s taken whole include all their
             catchments, ditch drainage included. False applies
             ``exclude_artificial`` inside whole HUC12s too (leaves holes).
+        use_cracked_routing: Add terrain-cracked ditch pieces whose
+            cracked routing (``cracked_to_catchment_id``) drains into the
+            watershed. Ignored if the database has no cracked routing.
         use_ditch_parts: Use cracked ditch parts (``ditch_parts`` table) in
             place of whole ditch catchments for trace contributors and the
             canal fill. Ignored if the database has no parts.
         add_trace_contributors: Add the catchments (and ditch parts)
             recorded as passed through by reconnection traces ending at
             receivers in the watershed, unless they are sinks.
+        trace_contributor_upstream: ``divergence`` (default) also adds the
+            divergence (braid) catchments that route into a trace
+            contributor, following only divergence catchments upstream;
+            ``none`` adds contributors alone. A full upstream walk is not
+            offered: from a main-stem catchment it would pull in whole
+            basins.
         trace_contributors_exclude_ditches: Skip trace contributors that are
             whole ditch catchments. Ditch parts are always added.
         fill_canals: Run the canal-fill geometry check. False skips it.
@@ -152,6 +182,13 @@ class WatershedConfig:
         fill_min_inside: Share of a candidate's area that must lie within
             the footprint for it to be added (1.0 = completely within;
             default 0.45).
+        fill_scope: Which HUC12s the canal fill checks: ``home`` (default,
+            the selected flowline's HUC12 only, which is fast) or
+            ``walked`` (every HUC12 walked catchment by catchment, plus
+            their WBD neighbors not taken whole).
+        fill_respects_cracked_routing: Skip ditch pieces that have cracked
+            routing; the terrain trace already decided where they drain, so
+            the fill only handles canal features it could not place.
         fill_context_steps: WBD links around each checked HUC12 whose
             watershed catchments form the footprint (2 catches holes
             enclosed with help from neighbors of neighbors).
@@ -164,12 +201,16 @@ class WatershedConfig:
         exclude_artificial: bool = True,
         whole_huc12_includes_ditches: bool = True,
         use_ditch_parts: bool = True,
+        use_cracked_routing: bool = True,
         add_trace_contributors: bool = True,
+        trace_contributor_upstream: str = "divergence",
         trace_contributors_exclude_ditches: bool = True,
         fill_canals: bool = True,
-        fill_buffer_m: float = 100.0,
+        fill_buffer_m: float = 150.0,
         fill_min_inside: float = 0.45,
         fill_context_steps: int = 2,
+        fill_scope: str = "home",
+        fill_respects_cracked_routing: bool = True,
     ) -> None:
         """Initializes and validates query settings."""
         self.db_dir = Path(db_dir)
@@ -181,13 +222,24 @@ class WatershedConfig:
         self.exclude_artificial = bool(exclude_artificial)
         self.whole_huc12_includes_ditches = bool(whole_huc12_includes_ditches)
         self.use_ditch_parts = bool(use_ditch_parts)
+        self.use_cracked_routing = bool(use_cracked_routing)
         self.add_trace_contributors = bool(add_trace_contributors)
+        self.trace_contributor_upstream = str(
+            trace_contributor_upstream).lower()
+        if self.trace_contributor_upstream not in ("divergence", "none"):
+            raise ValueError(
+                "trace_contributor_upstream must be 'divergence' or 'none'.")
         self.trace_contributors_exclude_ditches = bool(
             trace_contributors_exclude_ditches)
         self.fill_canals = bool(fill_canals)
         self.fill_buffer_m = float(fill_buffer_m)
         self.fill_min_inside = float(fill_min_inside)
         self.fill_context_steps = int(fill_context_steps)
+        self.fill_scope = str(fill_scope).lower()
+        if self.fill_scope not in ("home", "walked"):
+            raise ValueError("fill_scope must be 'home' or 'walked'.")
+        self.fill_respects_cracked_routing = bool(
+            fill_respects_cracked_routing)
         if not 0.0 < self.fill_min_inside <= 1.0:
             raise ValueError("fill_min_inside must be in (0, 1].")
 
@@ -213,6 +265,8 @@ class Watershed:
     trace_contributor_ids: list[str] = field(default_factory=list)
     trace_contributor_part_ids: list[str] = field(default_factory=list)
     trace_contributor_area_km2: float = 0.0
+    cracked_routing_part_ids: list[str] = field(default_factory=list)
+    cracked_routing_area_km2: float = 0.0
     filled_canal_ids: list[str] = field(default_factory=list)
     filled_part_ids: list[str] = field(default_factory=list)
     filled_canal_area_km2: float = 0.0
@@ -231,6 +285,9 @@ class Watershed:
             "trace_contributor_parts": len(self.trace_contributor_part_ids),
             "trace_contributor_area_km2": round(
                 self.trace_contributor_area_km2, 3),
+            "cracked_routing_parts": len(self.cracked_routing_part_ids),
+            "cracked_routing_area_km2": round(
+                self.cracked_routing_area_km2, 3),
             "filled_canals": len(self.filled_canal_ids),
             "filled_parts": len(self.filled_part_ids),
             "filled_canal_area_km2": round(self.filled_canal_area_km2, 3),
@@ -294,15 +351,29 @@ class WatershedFinder:
                 ids, parts)
 
         # 3. Canal fill.
+        # Cracked routing: pieces draining into the watershed (after
+        # contributors, which can add receivers; before the fill, so it
+        # sees the expanded boundary).
+        cracked = self._add_cracked_routing(ids, parts)
+
         filled: list[str] = []
         filled_parts: list[str] = []
         if self.config.fill_canals:
-            filled, filled_parts = self._fill_canals(ids, set(whole), parts)
+            filled, filled_parts = self._fill_canals(
+                ids, set(whole), parts,
+                homes={self._huc_of.get(c) for c in starts})
+
+            # Second cracked-routing pass: the fill can add catchments that
+            # are themselves cracked receivers (for example canal-fed or
+            # orphan catchments); add the pieces that drain into them.
+            # Terrain-based, so the boundary does not creep.
+            cracked += self._add_cracked_routing(ids, parts)
 
         # A part is redundant if its parent is in the watershed whole.
         info = self._parts()
         parts = {p for p in parts if info[p]["parent"] not in ids}
         contributor_parts = [p for p in contributor_parts if p in parts]
+        cracked = [p for p in cracked if p in parts]
         filled_parts = [p for p in filled_parts if p in parts]
 
         return Watershed(
@@ -320,6 +391,8 @@ class WatershedFinder:
             trace_contributor_area_km2=(
                 self._area(set(contributors))
                 + self._part_area(set(contributor_parts))),
+            cracked_routing_part_ids=sorted(cracked),
+            cracked_routing_area_km2=self._part_area(set(cracked)),
             filled_canal_ids=sorted(filled),
             filled_part_ids=sorted(filled_parts),
             filled_canal_area_km2=(
@@ -419,11 +492,19 @@ class WatershedFinder:
         """
         self._load_graph()
         whole = set(shed.whole_huc12s) if self._has_outlines() else set()
-        pieces = list(self._huc_outlines(sorted(whole)).values())
+        pieces = self._whole_huc_pieces(whole)
         rest = [c for c in shed.catchment_ids
                 if self._huc_of.get(c) not in whole]
         pieces += list(self._shapes(rest).geometry.values)
-        pieces += list(self._part_shapes(shed.part_ids).geometry.values)
+        # Pieces draining into a whole HUC12 are already in its stored
+        # outline (folded in at build time); draw only the others.
+        info = self._parts()
+        folded = self._outlines_fold_pieces()
+        drawn = [p for p in shed.part_ids
+                 if not (folded and info[p].get("to")
+                         and info[p]["parent"] in self._cracked_parents
+                         and self._huc_of.get(info[p]["to"]) in whole)]
+        pieces += list(self._part_shapes(drawn).geometry.values)
         outline = shapely.union_all(pieces)
         return gpd.GeoDataFrame(
             [{"flowline_id": shed.flowline_id,
@@ -433,6 +514,8 @@ class WatershedFinder:
               "trace_contributors": len(shed.trace_contributor_ids),
               "trace_contributor_parts": len(shed.trace_contributor_part_ids),
               "trace_contributor_area_km2": shed.trace_contributor_area_km2,
+              "cracked_routing_parts": len(shed.cracked_routing_part_ids),
+              "cracked_routing_area_km2": shed.cracked_routing_area_km2,
               "filled_canals": len(shed.filled_canal_ids),
               "filled_parts": len(shed.filled_part_ids),
               "filled_canal_area_km2": shed.filled_canal_area_km2}],
@@ -456,7 +539,8 @@ class WatershedFinder:
             file_name: Output file name, for example ``"watershed.geojson"``.
             dissolve: One outline feature (True) or one feature per
                 catchment (False). Per-catchment output flags trace
-                contributors (``trace_contributor`` = 1) and canal fills
+                contributors (``trace_contributor`` = 1), cracked routing
+                (``cracked_routing`` = 1), and canal fills
                 (``filled_canal`` = 1); ditch parts have ``is_part`` = 1
                 and ``parent_catchment_id``.
             fields: Database fields added to each feature when ``dissolve``
@@ -492,6 +576,8 @@ class WatershedFinder:
             features["trace_contributor"] = features["catchment_id"].isin(
                 set(shed.trace_contributor_ids)
                 | set(shed.trace_contributor_part_ids)).astype(int)
+            features["cracked_routing"] = features["catchment_id"].isin(
+                set(shed.cracked_routing_part_ids)).astype(int)
             features["filled_canal"] = features["catchment_id"].isin(
                 set(shed.filled_canal_ids)
                 | set(shed.filled_part_ids)).astype(int)
@@ -632,19 +718,69 @@ class WatershedFinder:
                     continue
                 parts.add(pid)
                 added_parts.append(pid)
+        # Divergence-only walk: braid catchments routing into a contributor
+        # (directly or through other braid catchments). Stops at anything
+        # that is not a divergence catchment, so it cannot pull in the basin
+        # above a main-stem catchment a trace happened to cross.
+        if self.config.trace_contributor_upstream == "divergence" and added:
+            self._load_graph()
+            queue = deque(u for c in added for u in self._upstream.get(c, ()))
+            while queue:
+                up = queue.popleft()
+                if (up in ids or up in self._sink_ids
+                        or up not in self._divergence_ids or self._skip(up)):
+                    continue
+                ids.add(up)
+                added.append(up)
+                queue.extend(self._upstream.get(up, ()))
         return added, added_parts
 
     # ------------------------------------------------------------------
     # Step 3: canal fill
     # ------------------------------------------------------------------
 
+    def _add_cracked_routing(
+        self,
+        ids: set[str],
+        parts: set[str],
+    ) -> list[str]:
+        """Adds ditch pieces whose cracked routing drains into the watershed.
+
+        A terrain-cracked piece records the first non-ditch catchment its
+        cells drain to (``cracked_to_catchment_id``). Every piece whose
+        receiver is in the watershed is added, unless its parent is already
+        in the watershed whole or it is a sink. ``parts`` is updated in
+        place.
+
+        Returns:
+            Part IDs added.
+        """
+        if not (self.config.use_cracked_routing and self._use_parts()):
+            return []
+        info = self._parts()
+        added: list[str] = []
+        for receiver in sorted(ids):
+            for pid in self._parts_by_receiver.get(receiver, ()):
+                part = info[pid]
+                if (pid in parts or part["parent"] in ids
+                        or part["status"] in SINK_STATUSES):
+                    continue
+                parts.add(pid)
+                added.append(pid)
+        return added
+
     def _fill_canals(
         self,
         ids: set[str],
         whole: set[str],
         parts: set[str],
+        homes: set[str] | None = None,
     ) -> tuple[list[str], list[str]]:
         """Adds catchments (or ditch parts) within the buffered footprint.
+
+        With ``fill_scope="home"`` only the selected flowline's HUC12(s)
+        are checked; with ``fill_respects_cracked_routing`` ditch pieces
+        that have cracked routing are not candidates.
 
         ``ids`` and ``parts`` are updated in place.
 
@@ -667,10 +803,13 @@ class WatershedFinder:
         # Check walked HUC12s and their WBD neighbors (not taken whole): a
         # canal can be assigned to a neighboring HUC12 yet lie inside the
         # watershed.
-        check = set(walked)
-        for huc in walked:
-            check |= self._huc_neighborhood(huc, 1)
-        check -= whole
+        if self.config.fill_scope == "home" and homes:
+            check = {h for h in homes if h} - whole
+        else:
+            check = set(walked)
+            for huc in walked:
+                check |= self._huc_neighborhood(huc, 1)
+            check -= whole
 
         sinks = ",".join("?" * len(SINK_STATUSES))
         canal_only = (" AND behind_artificial = 1"
@@ -692,9 +831,12 @@ class WatershedFinder:
             part_candidates: list[str] = []
             if use_parts:
                 cracked = self._parts_by_parent
-                part_candidates = [pid for c in candidates
-                                   for pid in cracked.get(c, ())
-                                   if pid not in parts]
+                part_candidates = [
+                    pid for c in candidates for pid in cracked.get(c, ())
+                    if pid not in parts
+                    and not (self.config.fill_respects_cracked_routing
+                             and info[pid].get("to"))
+                ]
                 candidates = [c for c in candidates if c not in cracked]
             if not candidates and not part_candidates:
                 continue
@@ -704,6 +846,23 @@ class WatershedFinder:
             # with help from neighboring HUC12s is still caught.
             context = self._huc_neighborhood(huc,
                                              self.config.fill_context_steps)
+            candidate_shapes = self._shapes(candidates)
+            candidate_parts = self._part_shapes(part_candidates)
+            if candidate_shapes.empty and candidate_parts.empty:
+                continue
+
+            # Holes are filled on the full shape (exact), then the filled
+            # shape is clipped to a box around the candidates, padded well
+            # past the buffer, before buffering (the slow step). Within the
+            # padding the footprint is identical to buffering the whole
+            # shape, so results do not change.
+            bounds = shapely.union_all(
+                list(candidate_shapes.geometry.values)
+                + list(candidate_parts.geometry.values)).bounds
+            pad = max(3000.0, 10.0 * self.config.fill_buffer_m)
+            window = shapely.box(bounds[0] - pad, bounds[1] - pad,
+                                 bounds[2] + pad, bounds[3] + pad)
+
             stored = (self._huc_outlines(sorted(context & whole))
                       if self._has_outlines() else {})
             members = self._shapes(
@@ -711,34 +870,46 @@ class WatershedFinder:
                  for c in by_context.get(h, ())])
             member_parts = self._part_shapes(
                 [p for h in context for p in part_by_context.get(h, ())])
-            outline = shapely.union_all(
-                list(stored.values())
-                + list(members.geometry.values)
-                + list(member_parts.geometry.values))
+            pieces = (list(stored.values())
+                      + list(members.geometry.values)
+                      + list(member_parts.geometry.values))
+            if not pieces:
+                continue
+            outline = shapely.union_all(pieces)
             filled = shapely.union_all([
                 Polygon(poly.exterior)
-                for poly in getattr(outline, "geoms", [outline])])
-            footprint = filled.buffer(self.config.fill_buffer_m)
-            shapely.prepare(footprint)
+                for poly in getattr(outline, "geoms", [outline])
+                if poly.geom_type == "Polygon"])
+            filled = filled.intersection(window)
+            if filled.is_empty:
+                continue
+            shapely.prepare(filled)
+            reach = self.config.fill_buffer_m
 
             for shapes, key, target in (
-                (self._shapes(candidates), "catchment_id", added),
-                (self._part_shapes(part_candidates), "part_id", added_parts),
+                (candidate_shapes, "catchment_id", added),
+                (candidate_parts, "part_id", added_parts),
             ):
                 if shapes.empty:
                     continue
-                shapes = shapes[shapely.intersects(footprint,
-                                                   shapes.geometry.values)]
-                if shapes.empty:
+                geoms = shapes.geometry.values
+                # A candidate only meets the footprint within ``reach`` of
+                # itself, so buffer just that local part of the filled shape
+                # per candidate (vectorized). Exact: same result as
+                # buffering the whole shape.
+                near = shapely.dwithin(filled, geoms, reach)
+                if not near.any():
                     continue
-                if self.config.fill_min_inside >= 1.0:
-                    keep = shapely.covers(footprint, shapes.geometry.values)
-                else:
-                    inside = shapely.area(shapely.intersection(
-                        footprint, shapes.geometry.values))
-                    keep = (inside / shapes.geometry.area.to_numpy()
-                            >= self.config.fill_min_inside)
-                target.extend(shapes.loc[keep, key])
+                shapes = shapes[near]
+                geoms = shapes.geometry.values
+                local = shapely.intersection(
+                    filled, shapely.buffer(geoms, reach * 1.01))
+                footprints = shapely.buffer(local, reach)
+                inside = shapely.area(shapely.intersection(geoms, footprints))
+                share = inside / shapely.area(geoms)
+                threshold = (1.0 - 1e-9 if self.config.fill_min_inside >= 1.0
+                             else self.config.fill_min_inside)
+                target.extend(shapes.loc[share >= threshold, key])
 
         ids.update(added)
         parts.update(added_parts)
@@ -758,14 +929,21 @@ class WatershedFinder:
             return self._part_info
         self._part_info: dict[str, dict[str, Any]] = {}
         self._parts_by_parent: dict[str, list[str]] = defaultdict(list)
+        self._parts_by_receiver: dict[str, list[str]] = defaultdict(list)
         if self._has_table("ditch_parts"):
-            for pid, parent, huc, status, area in self.db.execute(
+            to = ("cracked_to_catchment_id"
+                  if "cracked_to_catchment_id" in self._columns("ditch_parts")
+                  else "NULL")
+            for pid, parent, huc, status, area, receiver in self.db.execute(
                 "SELECT part_id, parent_catchment_id, huc12, routing_status, "
-                "part_area_km2 FROM ditch_parts"
+                f"part_area_km2, {to} FROM ditch_parts"
             ):
                 self._part_info[pid] = {"parent": parent, "huc12": huc,
-                                        "status": status, "area": area}
+                                        "status": status, "area": area,
+                                        "to": receiver}
                 self._parts_by_parent[parent].append(pid)
+                if receiver:
+                    self._parts_by_receiver[receiver].append(pid)
         self._parts_loaded = True
         return self._part_info
 
@@ -816,6 +994,12 @@ class WatershedFinder:
                     and not self.config.whole_huc12_includes_ditches)
         members = (rows[~rows["behind_artificial"].astype(bool)]
                    if excluded else rows)
+        # Fully terrain-cracked ditches enter piece by piece (cracked
+        # routing), not whole with their HUC12.
+        self._cracked_parents = self._fully_cracked_parents()
+        if self._cracked_parents_active():
+            members = members[
+                ~members["catchment_id"].isin(self._cracked_parents)]
         self._whole_members: dict[str, list[str]] = (
             members.groupby("huc12")["catchment_id"].apply(list).to_dict())
 
@@ -843,6 +1027,10 @@ class WatershedFinder:
         self._sink_ids = {r[0] for r in self.db.execute(
             "SELECT catchment_id FROM catchments "
             f"WHERE routing_status IN ({sinks})", SINK_STATUSES)}
+        self._divergence_ids = ({r[0] for r in self.db.execute(
+            "SELECT catchment_id FROM catchments "
+            "WHERE network_role = 'removed_divergence'")}
+            if "network_role" in columns else set())
         self._ditch_ids = ({r[0] for r in self.db.execute(
             "SELECT catchment_id FROM catchments "
             "WHERE network_role = 'removed_artificial'")}
@@ -906,11 +1094,107 @@ class WatershedFinder:
             crs=self._crs(),
         )
 
+    def _whole_huc_pieces(self, whole: set[str]) -> list[Any]:
+        """Outline pieces for the HUC12s taken whole.
+
+        Uses stored upstream-closure outlines where a whole closure was
+        taken: each root (a whole HUC12 whose downstream HUC12 is not
+        whole) whose entire WBD upstream closure is in the whole set is one
+        stored polygon. Anything else uses per-HUC12 outlines. Identical
+        result, far fewer polygons to dissolve on large watersheds.
+        """
+        if not whole:
+            return []
+        if not self._has_outlines():
+            return []
+        if not self._has_table("huc12_closure_outline"):
+            return list(self._huc_outlines(sorted(whole)).values())
+        if not hasattr(self, "_closure_cache"):
+            self._closure_cache: dict[str, Any] = {}
+            self._closure_count = dict(self.db.execute(
+                "SELECT huc12, n_hucs FROM huc12_closure_outline"
+            ).fetchall())
+
+        upstream = self._huc_upstream
+        roots = [h for h in whole if self._huc_to.get(h) not in whole]
+        covered: set[str] = set()
+        use: list[str] = []
+        for root in roots:
+            seen = {root}
+            stack = [root]
+            while stack:
+                for u in upstream.get(stack.pop(), ()):
+                    if u in whole and u not in seen:
+                        seen.add(u)
+                        stack.append(u)
+            if len(seen) == self._closure_count.get(root, -1):
+                use.append(root)
+                covered |= seen
+
+        missing = [h for h in use if h not in self._closure_cache]
+        for chunk in _chunks(missing):
+            for huc, wkb in self.db.execute(
+                "SELECT huc12, wkb FROM huc12_closure_outline WHERE huc12 IN "
+                f"({','.join('?' * len(chunk))})", chunk,
+            ):
+                self._closure_cache[huc] = shapely.from_wkb(wkb)
+        pieces = [self._closure_cache[h] for h in use]
+        pieces += list(self._huc_outlines(sorted(whole - covered)).values())
+        return pieces
+
+    def _fully_cracked_parents(self) -> set[str]:
+        """Ditch catchments whose every piece has terrain cracked routing.
+
+        These enter watersheds piece by piece through cracked routing, never
+        whole with their HUC12. Must match Build_Database.cracked_parents.
+        """
+        if not self._has_table("ditch_parts") or (
+                "cracked_to_catchment_id" not in self._columns("ditch_parts")):
+            return set()
+        return {r[0] for r in self.db.execute(
+            "SELECT parent_catchment_id FROM ditch_parts "
+            "GROUP BY parent_catchment_id "
+            "HAVING COUNT(*) = COUNT(cracked_to_catchment_id)")}
+
+    def _cracked_parents_active(self) -> bool:
+        """True when whole HUC12s take cracked ditches by piece."""
+        return bool(self.config.use_ditch_parts
+                    and self.config.use_cracked_routing
+                    and self._cracked_parents)
+
+    def _outlines_fold_pieces(self) -> bool:
+        """True if stored outlines already include pieces draining in."""
+        if not hasattr(self, "_fold"):
+            row = self.db.execute(
+                "SELECT value FROM metadata "
+                "WHERE key = 'outline_pieces_folded'").fetchone()
+            self._fold = bool(row and json.loads(row[0])
+                              and self._has_outlines())
+        return self._fold
+
     def _has_outlines(self) -> bool:
-        """True if the database stores per-HUC12 outlines."""
+        """True if stored per-HUC12 outlines match this query's rules.
+
+        Outlines built with fully cracked ditch parents left out are used
+        when whole HUC12s take those ditches by piece, and outlines with
+        ditches whole when they do not. Otherwise catchments are dissolved
+        directly (slower, always correct).
+        """
         if not hasattr(self, "_outlines_available"):
-            self._outlines_available = self._has_table("huc12_outline")
+            self._load_graph()
             self._outline_cache: dict[str, Any] = {}
+            available = self._has_table("huc12_outline")
+            if (self.config.exclude_artificial
+                    and not self.config.whole_huc12_includes_ditches):
+                available = False  # outlines include canal drainage
+            if available and self._cracked_parents:
+                row = self.db.execute(
+                    "SELECT value FROM metadata "
+                    "WHERE key = 'outlines_exclude_cracked_ditches'"
+                ).fetchone()
+                built_without = bool(json.loads(row[0])) if row else False
+                available = built_without == self._cracked_parents_active()
+            self._outlines_available = available
         return self._outlines_available
 
     def _huc_outlines(self, hucs: list[str]) -> dict[str, Any]:
@@ -968,16 +1252,20 @@ def main() -> None:
         exclude_artificial=True,         # leave out ditch drainage (walk)
         whole_huc12_includes_ditches=True,  # whole HUC12s: no canal holes
         use_ditch_parts=True,            # cracked ditch parts
+        use_cracked_routing=True,        # pieces draining in by terrain
         add_trace_contributors=True,     # catchments crossed by traces
+        trace_contributor_upstream="divergence",  # braid chains into them
         trace_contributors_exclude_ditches=True,  # skip whole-ditch ones
         fill_canals=True,                # canal-fill geometry check
-        fill_buffer_m=100.0,              # outward buffer on the footprint
+        fill_buffer_m=150.0,              # outward buffer on the footprint
         fill_min_inside=0.45,             # share of a candidate inside
+        fill_scope="home",                # check only the selected HUC12
+        fill_respects_cracked_routing=True,  # trust terrain-routed pieces
     ))
 
-    flowline_id = "23002900069187"  # replace with a source_id from the map
+    flowline_id = "23002900032471"  # replace with a source_id from the map
     shed = finder.watershed(flowline_id)
-    print(shed.summary())
+    print(json.dumps(shed.summary(), indent=2))
 
     # One dissolved outline (dissolve=True) or one feature per catchment.
     path = finder.write_geojson(shed, db_dir, "test.geojson", dissolve=False)
@@ -988,4 +1276,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
