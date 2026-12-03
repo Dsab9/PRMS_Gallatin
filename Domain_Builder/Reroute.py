@@ -280,15 +280,15 @@ class DendriticRouter:
         """
         self._load()
 
-        outlet = self._select_outlet()
+        outlets = self._select_outlets()
         graph = self._graph()
-        segments = self._build_segments(graph, outlet)
+        segments = self._build_segments(graph, outlets)
         repairs = self._segment_repairs(segments)
         hrus = self._build_hrus(segments)
 
         segments, hrus, waterbodies = self._add_waterbodies(segments, hrus)
 
-        report = self._report(graph, outlet, segments, hrus)
+        report = self._report(graph, outlets, segments, hrus)
         self._write(segments, repairs, hrus, waterbodies, report)
 
         return report
@@ -378,6 +378,26 @@ class DendriticRouter:
     # Segments
     # ------------------------------------------------------------------
 
+    def _select_outlets(self) -> list[str]:
+        """Returns the explicit outlet or every flagged outlet.
+
+        The refactor step flags one outlet (``outlet_mode="single"``) or
+        every natural network end (``"all"``); each becomes a segment with
+        ``to_segment_id`` = 0, as PRMS allows.
+        """
+        f = self.flowlines
+        if self.config.outlet_source_id is not None:
+            return [self._select_outlet()]
+        if "is_outlet" not in f.columns or f["is_outlet"].sum() < 1:
+            raise ValueError(
+                "No flowline has is_outlet = 1; rerun the refactor step or "
+                "set outlet_source_id explicitly."
+            )
+        outlets = [str(i) for i in f.index[f["is_outlet"] == 1]]
+        area = f.get("natural_upstream_area_km2",
+                     pd.Series(0.0, index=f.index))
+        return sorted(outlets, key=lambda o: -float(area.get(o, 0.0) or 0.0))
+
     def _select_outlet(self) -> str:
         """Returns the explicit outlet or the flagged natural-network outlet."""
         f = self.flowlines
@@ -416,10 +436,17 @@ class DendriticRouter:
     def _build_segments(
         self,
         graph: nx.DiGraph,
-        outlet: str,
+        outlets: list[str],
     ) -> gpd.GeoDataFrame:
-        """Numbers segments upstream-to-downstream and measures them."""
-        members = nx.ancestors(graph, outlet) | {outlet}
+        """Numbers segments upstream-to-downstream and measures them.
+
+        Every network draining to an outlet is included; numbering is
+        upstream-first across all of them, and each outlet segment has
+        ``to_segment_id`` = 0.
+        """
+        members: set[str] = set()
+        for outlet in outlets:
+            members |= nx.ancestors(graph, outlet) | {outlet}
         subgraph = graph.subgraph(members)
 
         # Deterministic topological order: upstream before downstream, ties
@@ -436,7 +463,8 @@ class DendriticRouter:
             segments["to_source_id"].map(source_to_segment).fillna(0)
             .astype(int)
         )
-        segments["is_outlet"] = (segments["source_id"] == outlet).astype(int)
+        segments["is_outlet"] = segments["source_id"].isin(
+            set(outlets)).astype(int)
         segments.loc[segments["is_outlet"] == 1, "to_segment_id"] = 0
 
         segments["geom_length_m"] = segments.geometry.length
@@ -678,11 +706,12 @@ class DendriticRouter:
     def _report(
         self,
         graph: nx.DiGraph,
-        outlet: str,
+        outlets: list[str],
         segments: gpd.GeoDataFrame,
         hrus: gpd.GeoDataFrame,
     ) -> dict[str, Any]:
         """Builds the routing QA report."""
+        outlet = outlets[0]
         non_outlet = segments["is_outlet"] == 0
         order_ok = bool(
             (segments.loc[non_outlet, "to_segment_id"]
@@ -701,28 +730,36 @@ class DendriticRouter:
             (c, t) for c, t in zip(hrus["catchment_id"],
                                    hrus["to_catchment_id"]) if t
         )
-        outlet_catchment = hrus.loc[
-            hrus["source_id"] == outlet, "catchment_id"
+        outlet_catchments = hrus.loc[
+            hrus["source_id"].isin(set(outlets)), "catchment_id"
         ]
         routed_catchments = hrus.loc[
             hrus["routing_status"] == "routed", "catchment_id"
         ]
-        if not outlet_catchment.empty:
-            reach = nx.ancestors(
-                catchment_graph, outlet_catchment.iloc[0]
-            ) | {outlet_catchment.iloc[0]}
-            routed_not_reaching = int((~routed_catchments.isin(reach)).sum())
-        else:
-            routed_not_reaching = int(len(routed_catchments))
+        # A routed catchment must reach some catchment with no downstream
+        # catchment (an outlet catchment, or a catchmentless outlet's
+        # receiver).
+        terminal = {c for c, t in zip(hrus["catchment_id"],
+                                      hrus["to_catchment_id"]) if not t}
+        reach: set[str] = set()
+        for node in set(outlet_catchments) | terminal:
+            if node in catchment_graph:
+                reach |= nx.ancestors(catchment_graph, node) | {node}
+        routed_not_reaching = int((~routed_catchments.isin(reach)).sum())
 
         report: dict[str, Any] = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "outlet_source_id": outlet,
+            "n_outlets": int(len(outlets)),
             "n_segments": int(len(segments)),
             "n_hrus": int(len(hrus)),
             "is_dag": bool(nx.is_directed_acyclic_graph(graph)),
             "single_outlet": bool(
                 (segments["to_segment_id"] == 0).sum() == 1
+            ),
+            "outlet_segments": int((segments["to_segment_id"] == 0).sum()),
+            "outlets_match_segments": bool(
+                (segments["to_segment_id"] == 0).sum() == len(outlets)
             ),
             "segment_order_upstream_first": order_ok,
             "catchment_graph_is_dag": bool(
@@ -772,7 +809,7 @@ class DendriticRouter:
             report["outlet_natural_upstream_area_km2"] = round(
                 float(
                     segments.loc[segments["is_outlet"] == 1,
-                                 "natural_upstream_area_km2"].iloc[0]
+                                 "natural_upstream_area_km2"].max()
                 ),
                 3,
             )

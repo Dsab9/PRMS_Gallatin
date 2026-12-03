@@ -19,7 +19,8 @@ Workflow:
 
     1. Resolve, download, and extract each HU4 archive (cached).
     2. Define the domain: HUC12s upstream of an outlet HUC12 (WBD ToHUC),
-       or a watershed polygon such as a gage-delineated basin.
+       a watershed polygon such as a gage-delineated basin, or every HUC12
+       in the listed HU4s (whole_hu4, for building a region HU4 by HU4).
     3. Keep catchments whose centroid (or representative point) lies in the
        domain. The union of those catchments is the footprint used for
        everything else: flowlines are selected against it (never clipped),
@@ -40,7 +41,9 @@ Prepared layers written to the output GeoPackage (all in ``work_crs``):
         Single polygon: the catchment footprint, with domain areas.
     prepared_huc12
         huc12, tohuc, is_outlet_huc12. In polygon mode, the HUC12s whose
-        reference point falls in the watershed (context only).
+        reference point falls in the watershed (context only). In whole_hu4
+        mode, every HUC12 of the HU4s; is_outlet_huc12 = 1 for each HUC12
+        that drains out of them (an HU4 can have several).
     prepared_sinks, prepared_junctions
         Optional supporting points.
 
@@ -163,11 +166,14 @@ VAA_FIELDS = (
 class NHDPlusHRConfig:
     """Stores NHDPlus HR source-preparation settings.
 
-    The domain is defined one of two ways (exactly one is required):
+    The domain is defined one of three ways (exactly one is required):
 
         outlet_huc12   all HUC12s upstream of this HUC12 (WBD ToHUC trace)
         domain_layer   a watershed polygon, for example a gage-delineated
                        basin: ``(folder, file_name, layer_name)``
+        whole_hu4      every HUC12 in ``hu4_codes``, for building a region
+                       HU4 by HU4 (the domain can drain out in several
+                       places)
 
     Args:
         output_dir: Folder receiving the prepared GeoPackage and QA products.
@@ -178,6 +184,8 @@ class NHDPlusHRConfig:
         domain_layer: Watershed polygon datasource as
             ``(folder, file_name, layer_name)``. ``layer_name`` may be None
             for single-layer files such as shapefiles.
+        whole_hu4: Use every HUC12 of the HU4s in ``hu4_codes`` as the
+            domain (``extra_huc12`` and ``exclude_huc12`` still apply).
         domain_query: Optional pandas query selecting domain_layer features,
             for example ``"huc8 == '10020008'"``.
         point_method: ``centroid`` or ``representative_point``; the point
@@ -185,9 +193,11 @@ class NHDPlusHRConfig:
         source_name: Optional local GDB/GPKG file name in ``source_dir``.
             When set, no archives are downloaded and ``hu4_codes`` is ignored.
         hu4_codes: HU4 archives to load. Defaults to the outlet's HU4;
-            required with ``domain_layer`` unless ``source_name`` is set.
-        extra_huc12: HUC12s added to the traced domain (HUC12 mode only).
-        exclude_huc12: HUC12s removed from the traced domain (HUC12 mode).
+            required with ``domain_layer`` or ``whole_hu4`` unless
+            ``source_name`` is set.
+        extra_huc12: HUC12s added to the domain (HUC12 and whole_hu4 modes).
+        exclude_huc12: HUC12s removed from the domain (HUC12 and whole_hu4
+            modes).
         work_crs: Projected CRS for all prepared layers.
         layer_map: Overrides for logical-to-physical layer names.
         layer_overrides: Logical layer replaced from another datasource, as
@@ -207,6 +217,7 @@ class NHDPlusHRConfig:
         source_dir: str | Path,
         outlet_huc12: str | None = None,
         domain_layer: tuple[str | Path, str, str | None] | None = None,
+        whole_hu4: bool = False,
         domain_query: str | None = None,
         point_method: str = "centroid",
         source_name: str | None = None,
@@ -222,10 +233,16 @@ class NHDPlusHRConfig:
         overwrite_download: bool = False,
     ) -> None:
         """Initializes and validates NHDPlus HR preparation settings."""
-        if (outlet_huc12 is None) == (domain_layer is None):
+        chosen = sum([outlet_huc12 is not None, domain_layer is not None,
+                      bool(whole_hu4)])
+        if chosen != 1:
             raise ValueError(
-                "Set exactly one of outlet_huc12 or domain_layer."
+                "Set exactly one of outlet_huc12, domain_layer, or "
+                "whole_hu4."
             )
+        self.whole_hu4 = bool(whole_hu4)
+        if self.whole_hu4 and not hu4_codes:
+            raise ValueError("whole_hu4 needs hu4_codes.")
 
         self.outlet_huc12 = (
             self._huc12(outlet_huc12, "outlet_huc12")
@@ -267,8 +284,8 @@ class NHDPlusHRConfig:
             default_hu4 = ()
         else:
             raise ValueError(
-                "hu4_codes is required with domain_layer unless "
-                "source_name points to a local datasource."
+                "hu4_codes is required with domain_layer or whole_hu4 "
+                "unless source_name points to a local datasource."
             )
 
         self.hu4_codes = tuple(
@@ -329,6 +346,15 @@ class NHDPlusHRConfig:
         return text
 
     @property
+    def domain_type(self) -> str:
+        """Returns ``huc12_trace``, ``whole_hu4``, or ``polygon``."""
+        if self.outlet_huc12 is not None:
+            return "huc12_trace"
+        if self.whole_hu4:
+            return "whole_hu4"
+        return "polygon"
+
+    @property
     def gpkg_path(self) -> Path:
         """Returns the prepared GeoPackage path."""
         return self.output_dir / self.gpkg_name
@@ -352,6 +378,7 @@ class NHDPlusHRConfig:
                 if self.domain_layer is not None
                 else []
             ),
+            "whole_hu4": self.whole_hu4,
             "domain_query": self.domain_query or "",
             "point_method": self.point_method,
             "gpkg_name": self.gpkg_name,
@@ -562,7 +589,8 @@ class NHDPlusHRPreparer:
         """
         self.sources = self._resolve_sources()
 
-        # 1. Domain polygon: HUC12 upstream trace or a watershed polygon.
+        # 1. Domain polygon: HUC12 upstream trace, a watershed polygon, or
+        #    every HUC12 of the listed HU4s.
         domain, huc12s = self._build_domain()
         source_bbox = tuple(
             gpd.GeoSeries([domain], crs=self.config.work_crs)
@@ -587,11 +615,7 @@ class NHDPlusHRPreparer:
         layers: dict[str, gpd.GeoDataFrame] = {
             "prepared_domain": gpd.GeoDataFrame(
                 {
-                    "domain_type": [
-                        "huc12_trace"
-                        if self.config.outlet_huc12 is not None
-                        else "polygon"
-                    ],
+                    "domain_type": [self.config.domain_type],
                     "domain_area_km2": [shapely.area(domain) / 1e6],
                     "catchment_area_km2": [shapely.area(footprint) / 1e6],
                 },
@@ -783,9 +807,10 @@ class NHDPlusHRPreparer:
     def _build_domain(self) -> tuple[Any, gpd.GeoDataFrame]:
         """Returns the domain polygon and the HUC12s describing it.
 
-        HUC12 mode returns the traced HUC12s. Polygon mode returns the
-        HUC12s whose reference point falls in the watershed, for context
-        only; the watershed polygon itself defines the domain.
+        HUC12 mode returns the traced HUC12s and whole_hu4 mode every HUC12
+        of the HU4s. Polygon mode returns the HUC12s whose reference point
+        falls in the watershed, for context only; the watershed polygon
+        itself defines the domain.
         """
         hucs = self._read("huc12", columns=["huc12", "tohuc", "name"])
         hucs["huc12"] = hucs["huc12"].astype(str).str.strip()
@@ -795,6 +820,10 @@ class NHDPlusHRPreparer:
         if self.config.outlet_huc12 is not None:
             traced = self._trace_huc12(hucs)
             return shapely.union_all(traced.geometry.values), traced
+
+        if self.config.whole_hu4:
+            whole = self._whole_hu4(hucs)
+            return shapely.union_all(whole.geometry.values), whole
 
         domain = self._read_domain_polygon()
         inside = hucs[self._in_domain(hucs, domain)].copy()
@@ -807,6 +836,47 @@ class NHDPlusHRPreparer:
         )
 
         return domain, inside[
+            ["huc12", "tohuc", "name", "is_outlet_huc12", "geometry"]
+        ].reset_index(drop=True)
+
+    def _whole_hu4(self, hucs: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+        """Returns every HUC12 of the HU4s in ``hu4_codes``.
+
+        ``extra_huc12`` are added and ``exclude_huc12`` removed. HUC12s whose
+        ToHUC leads outside the selection are flagged ``is_outlet_huc12``;
+        an HU4 can have several (rivers leaving separately, border
+        crossings, closed basins).
+        """
+        codes = set(self.config.hu4_codes)
+
+        missing_extra = set(self.config.extra_huc12) - set(hucs["huc12"])
+        if missing_extra:
+            raise ValueError(
+                f"extra_huc12 not found in WBDHU12: {sorted(missing_extra)}"
+            )
+
+        keep = hucs["huc12"].str[:4].isin(codes) | hucs["huc12"].isin(
+            self.config.extra_huc12
+        )
+        keep &= ~hucs["huc12"].isin(self.config.exclude_huc12)
+        output = hucs[keep].copy()
+
+        if output.empty:
+            raise ValueError(
+                f"No HUC12s for HU4 {sorted(codes)} in WBDHU12."
+            )
+
+        inside = set(output["huc12"])
+        output["is_outlet_huc12"] = (
+            ~output["tohuc"].isin(inside)
+        ).astype(int)
+
+        tqdm.write(
+            f"Domain: whole HU4 {sorted(codes)} ({len(output)} HUC12s, "
+            f"{int(output['is_outlet_huc12'].sum())} draining out of it)."
+        )
+
+        return output[
             ["huc12", "tohuc", "name", "is_outlet_huc12", "geometry"]
         ].reset_index(drop=True)
 
@@ -1387,13 +1457,10 @@ class NHDPlusHRPreparer:
 
         report: dict[str, Any] = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "domain_type": (
-                "huc12_trace"
-                if self.config.outlet_huc12 is not None
-                else "polygon"
-            ),
+            "domain_type": self.config.domain_type,
             "outlet_huc12": self.config.outlet_huc12,
             "domain_layer": self.config.to_dict()["domain_layer"],
+            "whole_hu4": self.config.whole_hu4,
             "point_method": self.config.point_method,
             "hu4_codes": list(self.config.hu4_codes),
             "sources": [str(path) for path in self.sources],
@@ -1412,6 +1479,11 @@ class NHDPlusHRPreparer:
                 else None
             ),
             "huc12_reference_count": int(len(huc12s)),
+            "outlet_huc12_count": int(
+                huc12s["is_outlet_huc12"].sum()
+                if "is_outlet_huc12" in huc12s.columns
+                else 0
+            ),
             "flowline_selection": self.flowline_selection,
             "catchment_source_fc_counts": {
                 str(k): int(v)
@@ -1480,17 +1552,27 @@ class NHDPlusHRPreparer:
 
 def main() -> None:
     """Prepares the full Gallatin domain from the HU4 1002 archive."""
+    # config = NHDPlusHRConfig(
+    #     outlet_huc12="100200081401",  # Logan HUC12
+    #     output_dir=Path(
+    #         r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
+    #         r"\PRMS_Gallatin\Domain_Builder\Logan"
+    #     ),
+    #     gpkg_name="nhdhr.gpkg",
+    #     source_dir=Path(
+    #         r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
+    #         r"\PRMS_Gallatin\Domain_Builder\Logan\Source_Data"
+    #     ),
+    # )
+
+    # Whole-HU4 alternative (one HU4 per domain, for a statewide build):
+
     config = NHDPlusHRConfig(
-        outlet_huc12="100200081401",  # Logan HUC12
-        output_dir=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\Logan"
-        ),
+        whole_hu4=True,
+        hu4_codes=("1002",),
+        output_dir=r"C:\Users\CND367\Documents\PRMS\MIHMS_gdb",
         gpkg_name="nhdhr.gpkg",
-        source_dir=Path(
-            r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-            r"\PRMS_Gallatin\Domain_Builder\Logan\Source_Data"
-        ),
+        source_dir=r"C:\Users\CND367\Documents\Python_Scripts\PRMS\PRMS_Gallatin\Domain_Builder\cache",
     )
 
     # Watershed-polygon alternative:

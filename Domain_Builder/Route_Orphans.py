@@ -338,6 +338,10 @@ class OrphanConfig:
         work_crs: Projected CRS for areas and adjacency.
         write_label_raster: Also write the drains-to labels for orphan cells
             as a GeoTIFF for review.
+        tile_size_m: Orphans are traced in square tiles of this size (by
+            centroid), each reading only its own padded window, so memory
+            stays bounded on large domains (0 = one window). Results do not
+            depend on it.
         pass_through_ditches: Orphan cell traces pass through ditch and
             via-ditch catchments to the first natural receiver, instead of
             routing orphans into canals (where they would count as ditch
@@ -372,6 +376,7 @@ class OrphanConfig:
         max_trace_m: float = 20000.0,
         work_crs: str = "EPSG:5070",
         write_label_raster: bool = False,
+        tile_size_m: float = 100000.0,
         pass_through_ditches: bool = True,
         consolidate_ditch_pieces: bool = True,
         merge_equivalent_pieces: int = 3,
@@ -423,6 +428,7 @@ class OrphanConfig:
         self.max_trace_m = float(max_trace_m)
         self.work_crs = str(work_crs)
         self.write_label_raster = bool(write_label_raster)
+        self.tile_size_m = float(tile_size_m)
         self.pass_through_ditches = bool(pass_through_ditches)
         self.consolidate_ditch_pieces = bool(consolidate_ditch_pieces)
         self.merge_equivalent_pieces = int(merge_equivalent_pieces)
@@ -471,6 +477,7 @@ class OrphanConfig:
             "max_trace_m": self.max_trace_m,
             "work_crs": self.work_crs,
             "write_label_raster": self.write_label_raster,
+            "tile_size_m": self.tile_size_m,
             "pass_through_ditches": self.pass_through_ditches,
             "consolidate_ditch_pieces": self.consolidate_ditch_pieces,
             "merge_equivalent_pieces": self.merge_equivalent_pieces,
@@ -656,10 +663,16 @@ class OrphanRouter:
         path inside one catchment, so each in-catchment cell is resolved
         once.
 
+        Tiling (``tile_size_m``): orphans are grouped into square tiles by
+        centroid, and each tile reads only its own window (members' bounds
+        plus ``max_trace_m``, the same padding a single window uses), so
+        memory stays bounded for any domain size and results do not change.
+
         Returns:
-            Dict with the per-cell next-catchment index (0 = reached
-            nothing), the catchment index raster, the catchment ID lookup,
-            transform, and CRS.
+            Dict with ``counts`` (orphan index, receiver index, cell count;
+            receiver 0 = reached nothing), the catchment ID lookup, and, when
+            the domain fits in one tile, the full rasters for the optional
+            label raster.
         """
         c = self.config
         cat = self.catchments
@@ -668,48 +681,13 @@ class OrphanRouter:
         offsets = (ESRI_D8_OFFSETS if c.flow_direction_encoding == "esri"
                    else INTERNAL_D8_OFFSETS)
 
-        with rasterio.open(c.flow_direction_path) as src:
-            if src.transform.e >= 0 or src.transform.b != 0:
-                raise ValueError("Flow-direction raster must be north-up.")
-
-            pad = c.max_trace_m
-            bounds = orphans.geometry.to_crs(src.crs).total_bounds
-            window = from_bounds(
-                bounds[0] - pad, bounds[1] - pad,
-                bounds[2] + pad, bounds[3] + pad,
-                src.transform,
-            ).round_offsets().round_lengths()
-            window = window.intersection(Window(0, 0, src.width, src.height))
-
-            direction = src.read(1, window=window)
-            transform = src.window_transform(window)
-            crs = src.crs
-
-        rows, cols = direction.shape
-        tqdm.write(f"D8 window: {rows:,} x {cols:,} cells")
-
-        drow = np.zeros(direction.shape, np.int8)
-        dcol = np.zeros(direction.shape, np.int8)
-        valid = np.zeros(direction.shape, bool)
-        for code, (dr, dc) in offsets.items():
-            hit = direction == code
-            drow[hit], dcol[hit], valid[hit] = dr, dc, True
-        del direction
-
-        # One raster for every catchment. Orphans are burned last so their
-        # cells are never hidden by a neighbor at shared edges.
+        # One catchment ordering for every tile. Orphans are burned last so
+        # their cells are never hidden by a neighbor at shared edges.
         others = cat[~cat["is_orphan"]]
         ordered = pd.concat([others, orphans])
         catchment_ids = ordered.index.to_numpy()
         is_orphan_index = np.concatenate(
             [[False], ordered["is_orphan"].to_numpy()]
-        )
-
-        catchment_index = features.rasterize(
-            ((g, i + 1) for i, g in
-             enumerate(ordered.geometry.to_crs(crs))),
-            out_shape=(rows, cols), transform=transform, fill=0,
-            dtype="int32",
         )
 
         # Which catchments can receive an orphan. With
@@ -728,13 +706,104 @@ class OrphanRouter:
                                      "pending_ditch", "pending_via_ditch")))
             receivable[1:] = ~ditch.to_numpy()
 
+        with rasterio.open(c.flow_direction_path) as src:
+            if src.transform.e >= 0 or src.transform.b != 0:
+                raise ValueError("Flow-direction raster must be north-up.")
+            crs = src.crs
+            geoms = ordered.geometry.to_crs(crs)
+            orphan_geoms = geoms.iloc[len(others):]
+
+            # Tiles by orphan centroid.
+            if c.tile_size_m > 0:
+                cx = orphan_geoms.centroid.x // c.tile_size_m
+                cy = orphan_geoms.centroid.y // c.tile_size_m
+                keys = list(zip(cx.astype(int), cy.astype(int)))
+            else:
+                keys = [(0, 0)] * len(orphan_geoms)
+            groups: dict[tuple[int, int], list[int]] = {}
+            for position, key in enumerate(keys):
+                groups.setdefault(key, []).append(len(others) + position)
+            single = len(groups) == 1
+            if not single:
+                tqdm.write(f"Orphan tracing in {len(groups)} tiles of "
+                           f"{c.tile_size_m / 1000:,.0f} km")
+
+            tree = shapely.STRtree(geoms.values)
+            frames = []
+            full: dict[str, Any] = {}
+            for members in tqdm(list(groups.values()), desc="Orphan tiles",
+                                unit="tile", disable=single):
+                tile_frame, rasters = self._trace_tile(
+                    src, geoms, tree, members, offsets, receivable,
+                    is_orphan_index, keep_rasters=single)
+                frames.append(tile_frame)
+                full = rasters
+
+        counts = (pd.concat(frames, ignore_index=True)
+                  .groupby(["orphan", "receiver"], as_index=False)["n"].sum()
+                  if frames else
+                  pd.DataFrame(columns=["orphan", "receiver", "n"]))
+        return {"counts": counts, "catchment_ids": catchment_ids,
+                "crs": crs, **full}
+
+    def _trace_tile(
+        self,
+        src: Any,
+        geoms: Any,
+        tree: Any,
+        members: list[int],
+        offsets: dict[int, tuple[int, int]],
+        receivable: np.ndarray,
+        is_orphan_index: np.ndarray,
+        keep_rasters: bool,
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Traces the cells of one tile's orphans; returns cell counts."""
+        c = self.config
+        pad = c.max_trace_m
+        bounds = shapely.total_bounds(geoms.values[members])
+        window = from_bounds(
+            bounds[0] - pad, bounds[1] - pad,
+            bounds[2] + pad, bounds[3] + pad,
+            src.transform,
+        ).round_offsets().round_lengths()
+        window = window.intersection(Window(0, 0, src.width, src.height))
+        direction = src.read(1, window=window)
+        transform = src.window_transform(window)
+
+        rows, cols = direction.shape
+        if keep_rasters:
+            tqdm.write(f"D8 window: {rows:,} x {cols:,} cells")
+
+        drow = np.zeros(direction.shape, np.int8)
+        dcol = np.zeros(direction.shape, np.int8)
+        valid = np.zeros(direction.shape, bool)
+        for code, (dr, dc) in offsets.items():
+            hit = direction == code
+            drow[hit], dcol[hit], valid[hit] = dr, dc, True
+        del direction
+
+        # Only catchments touching the window, burned in global order so
+        # orphans still land last; values are the global index + 1.
+        box = shapely.box(*rasterio.windows.bounds(window, src.transform))
+        nearby = np.sort(tree.query(box))
+        catchment_index = features.rasterize(
+            ((geoms.values[i], int(i) + 1) for i in nearby),
+            out_shape=(rows, cols), transform=transform, fill=0,
+            dtype="int32",
+        )
+
+        # Start only from this tile's orphans (others are traced in their
+        # own tile), but every orphan can still be a receiver.
+        start_mask = np.zeros(len(is_orphan_index), dtype=bool)
+        start_mask[np.asarray(members) + 1] = True
+        starts = start_mask[catchment_index]
         next_catchment = np.full((rows, cols), UNVISITED, np.int32)
-        orphan_cells = is_orphan_index[catchment_index]
-        start_rows, start_cols = np.nonzero(orphan_cells)
+        start_rows, start_cols = np.nonzero(starts)
 
         for r0, c0 in tqdm(
             zip(start_rows, start_cols), total=len(start_rows),
             desc="Tracing orphan cells", unit="cell", mininterval=2.0,
+            leave=keep_rasters,
         ):
             if next_catchment[r0, c0] != UNVISITED:
                 continue
@@ -770,14 +839,18 @@ class OrphanRouter:
 
             next_catchment[path_r, path_c] = result
 
-        return {
-            "next_catchment": next_catchment,
-            "catchment_index": catchment_index,
-            "orphan_cells": orphan_cells,
-            "catchment_ids": catchment_ids,
-            "transform": transform,
-            "crs": crs,
-        }
+        frame = pd.DataFrame({
+            "orphan": catchment_index[starts],
+            "receiver": np.where(next_catchment[starts] > 0,
+                                 next_catchment[starts], 0),
+        })
+        frame = frame.groupby(["orphan", "receiver"], as_index=False).size()
+        frame = frame.rename(columns={"size": "n"})
+        rasters = ({"next_catchment": next_catchment,
+                    "catchment_index": catchment_index,
+                    "orphan_cells": is_orphan_index[catchment_index],
+                    "transform": transform} if keep_rasters else {})
+        return frame, rasters
 
     # ------------------------------------------------------------------
     # Assignment
@@ -793,22 +866,10 @@ class OrphanRouter:
         adjacent fallback.
         """
         cat = self.catchments
-        cells = labels["orphan_cells"]
-        index = labels["catchment_index"]
-        nxt = labels["next_catchment"]
         ids = labels["catchment_ids"]
-
-        frame = pd.DataFrame({
-            "orphan": index[cells],
-            "receiver": np.where(nxt[cells] > 0, nxt[cells], 0),
-        })
-        if frame.empty:
+        counts = labels["counts"].copy()
+        if counts.empty:
             return
-
-        counts = (
-            frame.groupby(["orphan", "receiver"]).size().rename("n")
-            .reset_index()
-        )
         totals = counts.groupby("orphan")["n"].transform("sum")
         counts["share"] = counts["n"] / totals
         counts["orphan_id"] = ids[counts["orphan"].to_numpy() - 1]
@@ -1224,7 +1285,11 @@ class OrphanRouter:
         write_toml(snapshot, cfg.qa_dir / "orphan_config.toml")
 
         if cfg.write_label_raster:
-            self._write_label_raster(labels)
+            if "next_catchment" in labels:
+                self._write_label_raster(labels)
+            else:
+                tqdm.write("Label raster skipped: orphan tracing was tiled "
+                           "(set tile_size_m=0 to write it).")
 
     def _write_label_raster(self, labels: dict[str, Any]) -> None:
         """Writes, for orphan cells, the hru_id of the next catchment each

@@ -214,6 +214,17 @@ class NaturalNetworkConfig:
             Required for the ``dem_trace`` method.
         flow_direction_encoding: ``esri`` (1-128) or ``internal`` (0-8,
             the Route_Orphan_Catchments convention).
+        outlet_mode: ``all`` (default): every natural network end is an
+            outlet (flowlines leaving the domain and, with
+            ``outlets_include_terminals``, NHD terminal networks), so a
+            domain can drain out in several places, as an HU4 does.
+            ``single``: one outlet, the largest domain-leaving network.
+        min_outlet_area_km2: In ``all`` mode, networks smaller than this
+            (default 5 km2, mostly closed basins) are not outlets; their
+            catchments are left for Route_Orphans to route to a neighbor or
+            keep as sinks.
+        outlets_include_terminals: In ``all`` mode, NHD terminal networks
+            (closed basins, network ends at the border) are outlets too.
         outlet_source_id: Optional explicit outlet. Otherwise the natural
             flowline leaving the domain with the most upstream flowlines.
         flowline_layer: Prepared flowline layer name.
@@ -266,6 +277,10 @@ class NaturalNetworkConfig:
             part are merged too (0 = off).
         terrain_crack_keep_purity: A part whose majority receiver gets at
             least this share of its cells stays whole (one piece).
+        terrain_crack_tile_m: Ditch parts are cracked in square tiles of
+            this size (by centroid), each reading only its own window
+            (padded by 1.5 x ``dem_max_trace_m``), so memory stays bounded
+            on large domains such as a whole HU4 (0 = one window).
         terrain_crack_sieve_m2: Before polygonizing, groups of cells smaller
             than this (default 0.5 ha) join their largest neighbor, which
             removes D8 speckle on flat ground (0 = off).
@@ -295,6 +310,9 @@ class NaturalNetworkConfig:
         flow_direction: tuple[str | Path, str] | None = None,
         flow_direction_encoding: str = "esri",
         outlet_source_id: str | None = None,
+        outlet_mode: str = "all",
+        min_outlet_area_km2: float = 5.0,
+        outlets_include_terminals: bool = True,
         flowline_layer: str = "prepared_flowlines",
         catchment_layer: str = "prepared_catchments",
         work_crs: str = "EPSG:5070",
@@ -321,6 +339,7 @@ class NaturalNetworkConfig:
         terrain_crack_min_share: float = 0.0,
         terrain_crack_keep_purity: float = 0.98,
         terrain_crack_sieve_m2: float = 5000.0,
+        terrain_crack_tile_m: float = 100000.0,
         terrain_crack_pad_m: float = 5000.0,
         record_trace_contributors: bool = True,
         trace_contributor_min_m: float = 10.0,
@@ -354,6 +373,11 @@ class NaturalNetworkConfig:
         if self.flow_direction_encoding not in ("esri", "internal"):
             raise ValueError("flow_direction_encoding: 'esri' or 'internal'.")
 
+        self.outlet_mode = str(outlet_mode).lower()
+        if self.outlet_mode not in ("all", "single"):
+            raise ValueError("outlet_mode must be 'all' or 'single'.")
+        self.min_outlet_area_km2 = float(min_outlet_area_km2)
+        self.outlets_include_terminals = bool(outlets_include_terminals)
         self.outlet_source_id = (
             str(outlet_source_id) if outlet_source_id else None
         )
@@ -388,6 +412,7 @@ class NaturalNetworkConfig:
         self.terrain_crack_min_share = float(terrain_crack_min_share)
         self.terrain_crack_keep_purity = float(terrain_crack_keep_purity)
         self.terrain_crack_sieve_m2 = float(terrain_crack_sieve_m2)
+        self.terrain_crack_tile_m = float(terrain_crack_tile_m)
         self.terrain_crack_pad_m = float(terrain_crack_pad_m)
         self.record_trace_contributors = bool(record_trace_contributors)
         self.trace_contributor_min_m = float(trace_contributor_min_m)
@@ -448,6 +473,9 @@ class NaturalNetworkConfig:
             ),
             "flow_direction_encoding": self.flow_direction_encoding,
             "outlet_source_id": self.outlet_source_id or "",
+            "outlet_mode": self.outlet_mode,
+            "min_outlet_area_km2": self.min_outlet_area_km2,
+            "outlets_include_terminals": self.outlets_include_terminals,
             "flowline_layer": self.flowline_layer,
             "catchment_layer": self.catchment_layer,
             "work_crs": self.work_crs,
@@ -470,6 +498,7 @@ class NaturalNetworkConfig:
             "terrain_crack_min_share": self.terrain_crack_min_share,
             "terrain_crack_keep_purity": self.terrain_crack_keep_purity,
             "terrain_crack_sieve_m2": self.terrain_crack_sieve_m2,
+            "terrain_crack_tile_m": self.terrain_crack_tile_m,
             "terrain_crack_pad_m": self.terrain_crack_pad_m,
             "record_trace_contributors": self.record_trace_contributors,
             "trace_contributor_min_m": self.trace_contributor_min_m,
@@ -724,11 +753,11 @@ class NaturalNetworkBuilder:
         self._reconnect(graph)
         self.ditch_parts = self._crack_ditches()
 
-        outlet = self._select_outlet(graph)
-        self._finalize(graph, outlet)
+        outlets = self._select_outlets(graph)
+        self._finalize(graph, outlets)
 
         catchments = self._catchment_roles()
-        report = self._report(graph, outlet, catchments)
+        report = self._report(graph, outlets, catchments)
         self._write(catchments, report)
 
         return report
@@ -1093,57 +1122,18 @@ class NaturalNetworkBuilder:
         with rasterio.open(cfg.flow_direction_path) as source:
             crs = source.crs
             cell_m = raster_cell_size_m(source)
-            bounds = gpd.GeoSeries(
-                [shapely.box(*parts.total_bounds).buffer(
-                    cfg.terrain_crack_pad_m)], crs=cfg.work_crs,
-            ).to_crs(crs).total_bounds
-            window = from_bounds(*bounds, source.transform)
-            window = window.round_offsets().round_lengths().intersection(
-                Window(0, 0, source.width, source.height))
-            direction = source.read(1, window=window)
-            transform = source.window_transform(window)
-
-        rows, cols = direction.shape
-        drow = np.zeros(direction.shape, np.int8)
-        dcol = np.zeros(direction.shape, np.int8)
-        valid = np.zeros(direction.shape, bool)
-        for code, (dr, dc) in offsets.items():
-            hit = direction == code
-            drow[hit], dcol[hit], valid[hit] = dr, dc, True
-        del direction
 
         shapes_r = catchments.geometry.to_crs(crs).to_numpy()
-        label = rio_features.rasterize(
-            ((shapes_r[i], int(i) + 1) for i in order),
-            out_shape=(rows, cols), transform=transform, fill=0,
-            dtype="int32",
-        )
+        tree = shapely.STRtree(shapes_r)
+        rank = np.empty(len(order), dtype=np.int64)
+        rank[order] = np.arange(len(order))
         is_skip = np.concatenate([[True], skip.to_numpy()])
         sieve_cells = int(cfg.terrain_crack_sieve_m2 / max(cell_m * cell_m,
                                                            1e-6))
         max_steps = int(cfg.dem_max_trace_m / max(cell_m, 1e-6))
-        memo = np.full((rows, cols), -1, np.int32)
-
-        def receiver(r: int, c: int) -> int:
-            path = []
-            result = 0
-            for _ in range(max_steps):
-                if memo[r, c] >= 0:
-                    result = int(memo[r, c])
-                    break
-                path.append((r, c))
-                k = label[r, c]
-                if k and not is_skip[k]:
-                    result = int(k)
-                    break
-                if not valid[r, c]:
-                    break
-                r, c = r + int(drow[r, c]), c + int(dcol[r, c])
-                if not (0 <= r < rows and 0 <= c < cols):
-                    break
-            for cell in path:
-                memo[cell] = result
-            return result
+        # A trace can travel up to ~1.41 x its length (diagonal steps), so
+        # the pad keeps every trace inside its tile window.
+        pad = max(cfg.terrain_crack_pad_m, 1.5 * cfg.dem_max_trace_m)
 
         parts_r = parts.geometry.to_crs(crs)
         to_work = Transformer.from_crs(crs, cfg.work_crs, always_xy=True)
@@ -1153,92 +1143,185 @@ class NaturalNetworkBuilder:
             x, y = to_work.transform(coords[:, 0], coords[:, 1])
             return np.column_stack([x, y])
 
+        # Tiles by part centroid; each tile reads only its own window.
+        if cfg.terrain_crack_tile_m > 0:
+            tx = (parts_r.centroid.x // cfg.terrain_crack_tile_m).astype(int)
+            ty = (parts_r.centroid.y // cfg.terrain_crack_tile_m).astype(int)
+            keys = list(zip(tx, ty))
+        else:
+            keys = [(0, 0)] * len(parts_r)
+        tiles: dict[tuple[int, int], list[Any]] = {}
+        for index, key in zip(parts.index, keys):
+            tiles.setdefault(key, []).append(index)
+        if len(tiles) > 1:
+            tqdm.write(f"Terrain cracking in {len(tiles)} tiles of "
+                       f"{cfg.terrain_crack_tile_m / 1000:,.0f} km")
+
         out_rows = []
+        progress = tqdm(total=len(parts), desc="Terrain cracking ditch parts",
+                        unit="part", mininterval=2.0)
+        for members in tiles.values():
+            bounds = shapely.total_bounds(parts_r.loc[members].values)
+            with rasterio.open(cfg.flow_direction_path) as source:
+                window = from_bounds(bounds[0] - pad, bounds[1] - pad,
+                                     bounds[2] + pad, bounds[3] + pad,
+                                     source.transform)
+                window = window.round_offsets().round_lengths().intersection(
+                    Window(0, 0, source.width, source.height))
+                direction = source.read(1, window=window)
+                transform = source.window_transform(window)
+                box = shapely.box(*rasterio.windows.bounds(window,
+                                                           source.transform))
 
-        for index, part in tqdm(parts.iterrows(), total=len(parts),
-                                desc="Terrain cracking ditch parts",
-                                unit="part", mininterval=2.0):
-            geom_r = parts_r.loc[index]
-            sub = from_bounds(*geom_r.bounds, transform)
-            sub = sub.round_offsets(op="floor").round_lengths(op="ceil")
-            sub = Window(sub.col_off - 1, sub.row_off - 1,
-                         sub.width + 2, sub.height + 2).intersection(
-                Window(0, 0, cols, rows))
-            r0, c0 = int(sub.row_off), int(sub.col_off)
-            h, w = int(sub.height), int(sub.width)
-            sub_transform = rasterio.windows.transform(sub, transform)
-            mask = rio_features.rasterize(
-                [(geom_r, 1)], out_shape=(h, w), transform=sub_transform,
-                fill=0, dtype="uint8").astype(bool)
+            rows, cols = direction.shape
+            drow = np.zeros(direction.shape, np.int8)
+            dcol = np.zeros(direction.shape, np.int8)
+            valid = np.zeros(direction.shape, bool)
+            for code, (dr, dc) in offsets.items():
+                hit = direction == code
+                drow[hit], dcol[hit], valid[hit] = dr, dc, True
+            del direction
 
-            cells = np.argwhere(mask)
-            if len(cells) == 0:
-                out_rows.append(part.to_dict())
-                continue
+            # Only catchments touching the window, in the global burn order
+            # (ditch and via-ditch first, so receivers win shared edges).
+            nearby = tree.query(box)
+            nearby = nearby[np.argsort(rank[nearby], kind="stable")]
+            label = rio_features.rasterize(
+                ((shapes_r[i], int(i) + 1) for i in nearby),
+                out_shape=(rows, cols), transform=transform, fill=0,
+                dtype="int32",
+            )
+            # memo: receiver reached from a cell; dist: steps it took. A
+            # stored result is reused only if the current trace still has
+            # that many steps left, so results do not depend on the order
+            # cells are traced (or on tiling).
+            memo = np.full((rows, cols), -1, np.int32)
+            dist = np.zeros((rows, cols), np.int32)
 
-            recv = np.array([receiver(r0 + r, c0 + c) for r, c in cells])
-            unique, counts = np.unique(recv, return_counts=True)
-            top = unique[int(np.argmax(counts))]
-            if (len(unique) == 1
-                    or counts.max() / counts.sum()
-                    >= cfg.terrain_crack_keep_purity):
-                # Mostly drains one way: keep the part whole.
-                row = part.to_dict()
-                row["cracked_to_catchment_id"] = (
-                    ids[top - 1] if top > 0 else None)
-                row["crack_method"] = "terrain"
-                out_rows.append(row)
-                continue
+            def receiver(r: int, c: int) -> int:
+                path = []
+                result = 0
+                finished = False
+                via_memo = False
+                tail = 0
+                for step in range(max_steps):
+                    if memo[r, c] >= 0 and step + dist[r, c] <= max_steps:
+                        result = int(memo[r, c])
+                        tail = int(dist[r, c])
+                        finished = via_memo = True
+                        break
+                    path.append((r, c))
+                    k = label[r, c]
+                    if k and not is_skip[k]:
+                        result = int(k)
+                        finished = True
+                        break
+                    if not valid[r, c]:
+                        finished = True
+                        break
+                    r, c = r + int(drow[r, c]), c + int(dcol[r, c])
+                    if not (0 <= r < rows and 0 <= c < cols):
+                        finished = True
+                        break
+                # A trace cut by the step limit is not memoized: a later
+                # trace reaching these cells may still have steps left.
+                if finished:
+                    n = len(path)
+                    # Steps from path[j] to the receiver: to the path's last
+                    # cell (n - 1 - j), plus one more step and the stored
+                    # distance when it ended on a memoized cell.
+                    extra = 1 + tail if via_memo else 0
+                    for j, cell in enumerate(path):
+                        memo[cell] = result
+                        dist[cell] = n - 1 - j + extra
+                return result
 
-            # Piece raster: code per receiver, edges filled from nearest.
-            code = {k: i + 1 for i, k in enumerate(unique)}
-            grid = np.zeros((h, w), np.int32)
-            grid[cells[:, 0], cells[:, 1]] = [code[k] for k in recv]
-            _, (ri, ci) = ndimage.distance_transform_edt(
-                grid == 0, return_indices=True)
-            grid = grid[ri, ci]
-            # Remove D8 speckle: groups of cells smaller than the sieve size
-            # join their largest neighbor, so pieces are not scattered
-            # islands of single cells.
-            if sieve_cells > 1:
-                grid = rio_features.sieve(grid.astype(np.int32),
-                                          size=sieve_cells, connectivity=8)
+            for index in members:
+                part = parts.loc[index]
+                progress.update(1)
+                geom_r = parts_r.loc[index]
+                sub = from_bounds(*geom_r.bounds, transform)
+                sub = sub.round_offsets(op="floor").round_lengths(op="ceil")
+                sub = Window(sub.col_off - 1, sub.row_off - 1,
+                             sub.width + 2, sub.height + 2).intersection(
+                    Window(0, 0, cols, rows))
+                r0, c0 = int(sub.row_off), int(sub.col_off)
+                h, w = int(sub.height), int(sub.width)
+                sub_transform = rasterio.windows.transform(sub, transform)
+                mask = rio_features.rasterize(
+                    [(geom_r, 1)], out_shape=(h, w), transform=sub_transform,
+                    fill=0, dtype="uint8").astype(bool)
 
-            pieces = []
-            for k, i in code.items():
-                polys = [shapely.geometry.shape(g) for g, v in
-                         rio_features.shapes(grid, mask=grid == i,
-                                             transform=sub_transform)
-                         if v == i]
-                shape_r = shapely.union_all(polys)
-                shape_w = shapely.transform(shape_r, reproject)
-                piece = shape_w.intersection(part.geometry)
-                if not piece.is_empty and piece.area > 0:
-                    pieces.append([k, piece])
+                cells = np.argwhere(mask)
+                if len(cells) == 0:
+                    out_rows.append(part.to_dict())
+                    continue
 
-            # Close gaps so pieces tile the part: each leftover fragment
-            # joins the piece it shares the most boundary with (not the
-            # largest piece, which scattered hairlines along other pieces'
-            # edges). Then drop hairline fragments and merge small pieces.
-            covered = shapely.union_all([p for _, p in pieces])
-            rest = part.geometry.difference(covered)
-            if not rest.is_empty and pieces:
-                for fragment in getattr(rest, "geoms", [rest]):
-                    if fragment.is_empty:
-                        continue
-                    edge = fragment.buffer(0.01)
-                    shared = [edge.intersection(g).area for _, g in pieces]
-                    target = int(np.argmax(shared))
-                    pieces[target][1] = pieces[target][1].union(fragment)
-            pieces = [[k, drop_slivers(g)] for k, g in pieces]
-            pieces = self._merge_small_pieces(pieces, part.geometry.area)
+                recv = np.array([receiver(r0 + r, c0 + c) for r, c in cells])
+                unique, counts = np.unique(recv, return_counts=True)
+                top = unique[int(np.argmax(counts))]
+                if (len(unique) == 1
+                        or counts.max() / counts.sum()
+                        >= cfg.terrain_crack_keep_purity):
+                    # Mostly drains one way: keep the part whole.
+                    row = part.to_dict()
+                    row["cracked_to_catchment_id"] = (
+                        ids[top - 1] if top > 0 else None)
+                    row["crack_method"] = "terrain"
+                    out_rows.append(row)
+                    continue
 
-            for k, piece in pieces:
-                row = part.to_dict()
-                row["geometry"] = piece
-                row["cracked_to_catchment_id"] = ids[k - 1] if k > 0 else None
-                row["crack_method"] = "terrain"
-                out_rows.append(row)
+                # Piece raster: code per receiver, edges filled from nearest.
+                code = {k: i + 1 for i, k in enumerate(unique)}
+                grid = np.zeros((h, w), np.int32)
+                grid[cells[:, 0], cells[:, 1]] = [code[k] for k in recv]
+                _, (ri, ci) = ndimage.distance_transform_edt(
+                    grid == 0, return_indices=True)
+                grid = grid[ri, ci]
+                # Remove D8 speckle: groups of cells smaller than the sieve size
+                # join their largest neighbor, so pieces are not scattered
+                # islands of single cells.
+                if sieve_cells > 1:
+                    grid = rio_features.sieve(grid.astype(np.int32),
+                                              size=sieve_cells, connectivity=8)
+
+                pieces = []
+                for k, i in code.items():
+                    polys = [shapely.geometry.shape(g) for g, v in
+                             rio_features.shapes(grid, mask=grid == i,
+                                                 transform=sub_transform)
+                             if v == i]
+                    shape_r = shapely.union_all(polys)
+                    shape_w = shapely.transform(shape_r, reproject)
+                    piece = shape_w.intersection(part.geometry)
+                    if not piece.is_empty and piece.area > 0:
+                        pieces.append([k, piece])
+
+                # Close gaps so pieces tile the part: each leftover fragment
+                # joins the piece it shares the most boundary with (not the
+                # largest piece, which scattered hairlines along other pieces'
+                # edges). Then drop hairline fragments and merge small pieces.
+                covered = shapely.union_all([p for _, p in pieces])
+                rest = part.geometry.difference(covered)
+                if not rest.is_empty and pieces:
+                    for fragment in getattr(rest, "geoms", [rest]):
+                        if fragment.is_empty:
+                            continue
+                        edge = fragment.buffer(0.01)
+                        shared = [edge.intersection(g).area for _, g in pieces]
+                        target = int(np.argmax(shared))
+                        pieces[target][1] = pieces[target][1].union(fragment)
+                pieces = [[k, drop_slivers(g)] for k, g in pieces]
+                pieces = self._merge_small_pieces(pieces, part.geometry.area)
+
+                for k, piece in pieces:
+                    row = part.to_dict()
+                    row["geometry"] = piece
+                    row["cracked_to_catchment_id"] = ids[k - 1] if k > 0 else None
+                    row["crack_method"] = "terrain"
+                    out_rows.append(row)
+
+        progress.close()
 
         pieces = gpd.GeoDataFrame(out_rows, geometry="geometry",
                                   crs=cfg.work_crs)
@@ -1636,6 +1719,51 @@ class NaturalNetworkBuilder:
     # Outlet, status, and natural upstream area
     # ------------------------------------------------------------------
 
+    def _select_outlets(self, graph: nx.DiGraph) -> list[str]:
+        """Returns the outlets: one (explicit or ``single``) or every
+        natural network end (``all``), largest first.
+
+        In ``all`` mode, network ends that leave the domain are outlets,
+        and NHD terminal networks too with ``outlets_include_terminals``.
+        Unresolved captured reaches are not outlets. Networks below
+        ``min_outlet_area_km2`` are skipped. Size is the natural catchment
+        area draining to each end.
+        """
+        cfg = self.config
+        if cfg.outlet_source_id is not None or cfg.outlet_mode == "single":
+            return [self._select_outlet(graph)]
+
+        f = self.flowlines
+        status = f.get("dn_status", pd.Series("", index=f.index))
+        net = f.get("network_status", pd.Series("", index=f.index))
+        accepted = {"outside_domain", "outside_source"}
+        if cfg.outlets_include_terminals:
+            accepted.add("terminal")
+        ends = [n for n in graph if graph.out_degree(n) == 0
+                and status.get(n) in accepted
+                and net.get(n) not in ("repaired", "unresolved")]
+
+        area = self._network_area(graph)
+        ends = [n for n in ends if area.get(n, 0.0) >= cfg.min_outlet_area_km2]
+        if not ends:
+            return [self._select_outlet(graph)]
+        ends.sort(key=lambda n: -area.get(n, 0.0))
+        tqdm.write(
+            f"Outlets: {len(ends)} (largest {ends[0]}, "
+            f"{area.get(ends[0], 0.0):,.1f} km2 natural catchment area)"
+        )
+        return ends
+
+    def _network_area(self, graph: nx.DiGraph) -> dict[str, float]:
+        """Natural catchment area accumulated down the graph."""
+        own = (self.catchments.assign(a=self.catchments.geometry.area / 1e6)
+               .groupby("source_id")["a"].sum())
+        area = {node: float(own.get(node, 0.0)) for node in graph}
+        for node in nx.topological_sort(graph):
+            for child in graph.successors(node):
+                area[child] += area[node]
+        return area
+
     def _select_outlet(self, graph: nx.DiGraph) -> str:
         """Returns the explicit outlet or the best domain-leaving flowline.
 
@@ -1671,21 +1799,30 @@ class NaturalNetworkBuilder:
         )
         return outlet
 
-    def _finalize(self, graph: nx.DiGraph, outlet: str) -> None:
-        """Assigns network status, outlet reach, and natural upstream area."""
+    def _finalize(self, graph: nx.DiGraph, outlets: list[str]) -> None:
+        """Assigns network status, outlet reach, and natural upstream area.
+
+        Every flowline draining to an outlet gets ``reaches_outlet`` = 1 and
+        ``outlet_id`` (the outlet it drains to).
+        """
         f = self.flowlines
         natural = self._natural_ids()
 
-        reaches = nx.ancestors(graph, outlet) | {outlet}
-        f["reaches_outlet"] = f.index.isin(reaches).astype(int)
-        f["is_outlet"] = (f.index == outlet).astype(int)
+        outlet_of: dict[str, str] = {}
+        for outlet in outlets:
+            for node in nx.ancestors(graph, outlet) | {outlet}:
+                outlet_of.setdefault(node, outlet)
+        f["outlet_id"] = f.index.map(outlet_of)
+        f["reaches_outlet"] = f["outlet_id"].notna().astype(int)
+        outlet_set = set(outlets)
+        f["is_outlet"] = f.index.isin(outlet_set).astype(int)
 
         dn_status = f.get("dn_status", pd.Series("", index=f.index))
 
         for node in natural:
             if f.at[node, "network_status"] in ("repaired", "unresolved"):
                 continue
-            if node == outlet:
+            if node in outlet_set:
                 f.at[node, "network_status"] = "outlet"
             elif graph.out_degree(node) > 0:
                 f.at[node, "network_status"] = "linked"
@@ -1699,6 +1836,7 @@ class NaturalNetworkBuilder:
         removed = ~f.index.isin(natural)
         f.loc[removed, "network_status"] = "removed"
         f.loc[removed, "reaches_outlet"] = 0
+        f.loc[removed, "outlet_id"] = None
 
         # Natural upstream area: own catchment areas accumulated down the
         # final natural graph. Independent of NHD TotDASqKm.
@@ -2001,10 +2139,11 @@ class NaturalNetworkBuilder:
     def _report(
         self,
         graph: nx.DiGraph,
-        outlet: str,
+        outlets: list[str],
         catchments: gpd.GeoDataFrame,
     ) -> dict[str, Any]:
         """Builds the QA report."""
+        outlet = outlets[0]
         f = self.flowlines
         natural = f.loc[self._natural_ids()]
         repairs = pd.DataFrame(self.repairs)
@@ -2024,6 +2163,11 @@ class NaturalNetworkBuilder:
         report: dict[str, Any] = {
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "outlet_source_id": outlet,
+            "n_outlets": int(len(outlets)),
+            "largest_outlets": {
+                o: round(float(f.at[o, "natural_upstream_area_km2"]), 1)
+                for o in outlets[:10]
+            },
             "remove_artificial": self.config.remove_artificial,
             "is_dag": bool(nx.is_directed_acyclic_graph(graph)),
             "flow_class_counts": counts(f["flow_class"]),

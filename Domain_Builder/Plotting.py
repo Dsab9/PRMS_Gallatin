@@ -564,20 +564,25 @@ class DomainPlotter:
         lines: gpd.GeoDataFrame,
         handles: list[Any],
     ) -> None:
-        """Marks the outlet flowline or segment."""
+        """Marks every outlet flowline or segment (a domain such as an HU4
+        can drain out in several places); markers shrink when there are
+        many."""
         if "is_outlet" not in lines.columns:
             return
         outlet = lines[lines["is_outlet"] == 1]
         if outlet.empty:
             return
-        point = outlet.geometry.iloc[0].interpolate(0.5, normalized=True)
-        axis.scatter([point.x], [point.y], s=140, marker="*",
-                     color=OI["vermillion"], edgecolor=OI["black"],
-                     linewidth=0.6, zorder=10)
+        points = [g.interpolate(0.5, normalized=True)
+                  for g in outlet.geometry]
+        size = 140 if len(points) <= 5 else 60 if len(points) <= 50 else 25
+        axis.scatter([p.x for p in points], [p.y for p in points], s=size,
+                     marker="*", color=OI["vermillion"],
+                     edgecolor=OI["black"], linewidth=0.6, zorder=10)
+        label = "Outlet" if len(points) == 1 else f"Outlets ({len(points)})"
         handles.append(Line2D([0], [0], marker="*", color="w",
                               markerfacecolor=OI["vermillion"],
                               markeredgecolor=OI["black"], markersize=13,
-                              label="Outlet"))
+                              label=label))
 
     @staticmethod
     def _in_view(
