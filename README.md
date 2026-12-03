@@ -1,25 +1,30 @@
-# PRMS_Gallatin
+# MIHMS Domain Tools
 
-PRMS / pywatershed build of the Gallatin Basin, Montana.
-
-This repository holds the tooling used to build a hydrologic model domain for the Gallatin River basin from NHDPlus HR, and to summarize the resulting hydrologic response units (HRUs). The Gallatin is the test case for a larger goal: a cleaned, routed NHDPlus HR dataset that can serve as the domain for a statewide Montana integrated hydrologic model.
+Tools for building the model domain for the Montana statewide integrated hydrologic model (MIHMS), starting from NHDPlus HR. The Gallatin River basin is the test case, so the repository is still named `PRMS_Gallatin` on GitHub.
 
 > **Status:** active development. Module names, settings, and outputs may change.
+>
+> **Naming note:** the repository name reflects where the project started (a PRMS/pywatershed build of the Gallatin Basin). The scope is now a statewide domain, so a rename may be worth considering. <!-- TODO: decide on a new repo name and update this note -->
+
+## Goal
+
+Clean up the statewide Montana NHDPlus HR dataset so it can serve as the domain for MIHMS. The statewide model will run an ensemble bucket hydrologic model combined with ET and soil moisture models. Routing runs through catchments after a flowline is selected in an interactive interface, so catchments and flowlines are linked.
+
+The Gallatin is used as the test case because of current work on the Gallatin Stream and Aquifer Study (GASS). It also feeds a pywatershed (the Python implementation of PRMS) model of the Gallatin.
 
 ## Contents
 
 | Folder | Purpose |
 | --- | --- |
-| `Domain_Builder/` | Builds a routed model domain (segments, catchments, HRUs) from NHDPlus HR |
+| `Domain_Builder/` | Builds a routed domain (segments, catchments, HRUs) from NHDPlus HR |
+| `MIHMS_Routing/` <!-- TODO: confirm folder name --> | Routing for the statewide domain <!-- TODO: describe what is in this directory --> |
 | `HRU_Stats/` | Summary statistics for HRUs <!-- TODO: one-line description of what is computed and from which inputs --> |
 
-## Background
+## Why the domain needs re-routing
 
-The domain is built to run with [pywatershed](https://github.com/EC-USGS/pywatershed), the Python implementation of the USGS Precipitation-Runoff Modeling System (PRMS). pywatershed needs a routed network of segments and the HRUs that drain to them. Raw NHDPlus HR is not suitable for that as-is for the Gallatin: the valley contains canals, ditches, divergences, and artificial paths that create parallel and non-natural flow paths, and mapped sinks are overrepresented in the upper basin.
+Raw NHDPlus HR is not suitable as a routing network for the Gallatin as-is. The valley has canals, ditches, divergences, and artificial paths that create parallel and non-natural flow paths, and mapped sinks are overrepresented in the upper basin. The target is a dendritic network of natural flows, with divergences and canals eliminated from the final dataset. Mapped NHDPlus sinks are kept as sinks unless explicitly forced to route.
 
 ## Domain_Builder
-
-`Domain_Builder` re-routes NHDPlus HR into a dendritic network of natural flows. The goal for the final network is that divergences and canals are eliminated from the final dataset, while mapped NHDPlus sinks are kept as sinks unless they are explicitly forced to route.
 
 ### Workflow
 
@@ -39,7 +44,7 @@ All stages share one GeoPackage, and each stage reads the layers written by the 
 
 1. Edit the settings section at the top of `main.py`:
    - **Stage switches:** `RUN_PREPARE`, `RUN_REFACTOR`, `RUN_REROUTE`, `RUN_ORPHANS`, `RUN_PLOTS`, and `STOP_ON_ERROR`.
-   - **Paths:** working folder, GeoPackage name, NHDPlus HR source folder, HU4 code(s), and the flow-direction and raw DEM rasters. Folder and file name are kept as separate settings.
+   - **Paths:** working folder, GeoPackage name, NHDPlus HR source folder, HU4 code(s), and the flow-direction and raw DEM rasters. Folder and file name are separate settings.
    - **Domain:** set exactly one of a watershed polygon layer (`DOMAIN_LAYER`) or an outlet HUC12 (`OUTLET_HUC12`; the whole Gallatin is `100200081403`).
    - **Refactor options:** artificial path and canal removal, divergence handling, sink connection, ditch routing, and the reconnect methods (`passthrough`, `dem_trace`, `extension`).
    - **Orphan routing:** sink elevation buffer and whether to write a label raster.
@@ -61,13 +66,19 @@ All stages share one GeoPackage, and each stage reads the layers written by the 
 - A GeoPackage containing the layer produced by each stage.
 - A QA report and a TOML snapshot of the settings from each module.
 - `domain_qa/main_run.toml` from `main.py`: stages run, timings, and headline QA numbers.
-- QA maps (when plotting is enabled).
+- QA maps (when plotting is enabled). Plot colors are chosen to be colorblind-safe.
+
+## MIHMS routing
+
+<!-- TODO: describe the routing directory once its contents are confirmed: entry points, inputs (the master database), how flowline selection links to catchments, and outputs. -->
+
+Routing in the statewide model runs through catchments after selecting a flowline in an interactive interface.
 
 ## Roadmap
 
 - Rewrite `Route_Orphans.py`, which forces routing of misidentified sinks.
 - Build a statewide dataset from 13 HU4s (0904, 1002–1012, 1701): each HU4 is built as its own domain, then stitched into one master database.
-- Support the statewide model, which will run an ensemble bucket hydrologic model combined with ET and soil moisture models, with routing run through catchments after selecting a flowline in an interactive interface.
+- Connect the master database to the MIHMS routing interface.
 
 ## HRU_Stats
 
@@ -80,10 +91,6 @@ All stages share one GeoPackage, and each stage reads the layers written by the 
 - Windows is the development platform
 
 <!-- TODO: list packages (e.g. geopandas, rasterio, shapely, pywatershed) or add an environment.yml and link it here. -->
-
-## Related work
-
-This build supports the Gallatin Stream and Aquifer Study (GASS) and the broader effort toward a statewide Montana integrated hydrologic model.
 
 ## Contact
 
