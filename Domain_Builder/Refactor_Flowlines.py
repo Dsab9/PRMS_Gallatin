@@ -1281,7 +1281,9 @@ class NaturalNetworkBuilder:
                 # Remove D8 speckle: groups of cells smaller than the sieve size
                 # join their largest neighbor, so pieces are not scattered
                 # islands of single cells.
-                if sieve_cells > 1:
+                # (rasterio requires the sieve size to be smaller than the
+                # grid; a window that small has nothing to sieve.)
+                if 1 < sieve_cells < grid.size:
                     grid = rio_features.sieve(grid.astype(np.int32),
                                               size=sieve_cells, connectivity=8)
 

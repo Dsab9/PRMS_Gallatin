@@ -37,9 +37,12 @@ Outputs:
 
 from __future__ import annotations
 
+import argparse
 import gc
 import importlib
 import json
+import subprocess
+import sys
 import time
 import traceback
 from datetime import datetime, timezone
@@ -82,6 +85,11 @@ RESUME = True
 # Stop the whole run at the first failure (True), or skip that HU4 and
 # continue with the next (False).
 STOP_ON_ERROR = False
+
+# Build each HU4 in its own Python process. A crash inside compiled code
+# (GDAL, GEOS; Windows exit codes such as 0xC0000005) then only stops that
+# HU4, and every HU4 starts with fresh memory.
+RUN_IN_SUBPROCESS = True
 
 # ---------------------------------------------------------------------------
 # Paths (folder and file name kept separate)
@@ -499,8 +507,68 @@ def settings_snapshot() -> dict[str, Any]:
     }
 
 
+def run_child(code: str) -> dict[str, Any]:
+    """Builds one HU4 in a separate Python process.
+
+    The child runs this script with ``--hu4``, prints to the same console,
+    and writes the HU4's main_run.toml. A crash in compiled code ends only
+    the child; it is recorded here with its exit code.
+    """
+    t0 = time.perf_counter()
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                             "--hu4", code])
+    seconds = round(time.perf_counter() - t0, 1)
+    saved = read_run(code, newer_than=t0)
+    if result.returncode == 0 and saved is not None:
+        saved["total_seconds"] = seconds
+        return saved
+    reason = (f"crashed (exit code {result.returncode & 0xFFFFFFFF:#010x})"
+              if result.returncode < 0 or result.returncode > 1
+              else "failed")
+    if saved is None:
+        saved = {"status": {"process": reason}, "seconds": {},
+                 "headlines": {}}
+        (hu4_dir(code) / "domain_qa").mkdir(parents=True, exist_ok=True)
+        (hu4_dir(code) / "domain_qa" / "error.txt").write_text(
+            f"HU4 {code}: process {reason}, no Python traceback (a crash "
+            "in compiled code, for example GDAL). Rerun this HU4 alone to "
+            "see whether it repeats.\n", encoding="utf-8")
+    saved["total_seconds"] = seconds
+    saved["process"] = reason
+    return saved
+
+
+def read_run(code: str, newer_than: float | None = None
+             ) -> dict[str, Any] | None:
+    """Reads an HU4's main_run.toml (status, timings, headlines)."""
+    path = hu4_dir(code) / "domain_qa" / "main_run.toml"
+    if not path.exists():
+        return None
+    if newer_than is not None and (
+            path.stat().st_mtime < time.time()
+            - (time.perf_counter() - newer_than) - 5):
+        return None  # left over from an earlier run
+    try:
+        saved = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError):
+        return None
+    return {"status": saved.get("stage_status", {}),
+            "seconds": saved.get("stage_seconds", {}),
+            "headlines": {k: v for k, v in saved.items()
+                          if k.split("_", 1)[0] in STAGES}}
+
+
 def main() -> None:
     """Builds every HU4 in turn and writes the statewide summary."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hu4", help="build only this HU4 (child process)")
+    args = parser.parse_args()
+    if args.hu4:
+        result = build_hu4(args.hu4)
+        failed = any(v.startswith(("failed", "not run"))
+                     for v in result["status"].values())
+        sys.exit(1 if failed else 0)
+
     check_settings()
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc)
@@ -520,9 +588,18 @@ def main() -> None:
             results[code] = earlier
             continue
         t0 = time.perf_counter()
-        results[code] = build_hu4(code)
-        results[code]["total_seconds"] = round(time.perf_counter() - t0, 1)
+        if RUN_IN_SUBPROCESS:
+            results[code] = run_child(code)
+        else:
+            results[code] = build_hu4(code)
+            results[code]["total_seconds"] = round(
+                time.perf_counter() - t0, 1)
         gc.collect()
+        if STOP_ON_ERROR and not all(
+                v in ("ok", "skipped")
+                for v in results[code]["status"].values()):
+            print(f"Stopping: HU4 {code} did not finish (STOP_ON_ERROR).")
+            break
 
     ok = [c for c, r in results.items()
           if all(v in ("ok", "skipped") for v in r["status"].values())]
