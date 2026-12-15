@@ -99,10 +99,12 @@ STATUS_STYLES = {
                                 "\\\\\\"),
 }
 
-# Map 3: final routing_status fills (Route_Orphans.py output).
+# Map 3: final routing_status fills (Finalize_Routing.py output).
 FINAL_STYLES = {
     "routed": ("Routed by network", OI["light_grey"], None),
     "routed_orphan": ("Routed orphan", OI["yellow"], None),
+    "routed_piece": ("Ditch piece (terrain routed)", OI["orange"], None),
+    "routed_huc12": ("Re-routed inside HUC12", OI["green"], "..."),
     "routed_to_sink": ("Routed to retained sink", OI["purple"], "///"),
     "sink_retained": ("Retained sink", OI["sky_blue"], None),
     "unresolved": ("Unresolved", OI["grey"], "xx"),
@@ -112,6 +114,8 @@ FINAL_STYLES = {
 ARROW_STYLES = {
     "routed": ("Network routing", "#555555", 0.0012),
     "routed_orphan": ("Orphan routing", OI["vermillion"], 0.0018),
+    "routed_piece": ("Ditch piece routing", OI["orange"], 0.0018),
+    "routed_huc12": ("HUC12 re-routing", OI["green"], 0.0018),
     "routed_to_sink": ("Routing to sink", OI["purple"], 0.0018),
 }
 

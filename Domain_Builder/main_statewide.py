@@ -10,14 +10,17 @@ Stages per HU4, in order:
     2. refactor  Refactor_Flowlines.py  natural network, every outlet
     3. reroute   Reroute.py             segments, catchments, HRUs
     4. orphans   Route_Orphans.py       orphan routing, ditch pieces
-    5. plots     Plotting.py            QA maps (optional)
+    5. finalize  Finalize_Routing.py    ditch pieces as HRUs, HUC12
+                                        integrity, one routing tree
+    6. plots     Plotting.py            QA maps (optional)
 
 All HU4s share one statewide flow-direction raster and raw DEM. The raster
 steps (terrain cracking, orphan tracing) work in tiles, so memory stays
 bounded for any HU4 size.
 
-The SQLite database for watershed queries is built separately afterwards:
-run Build_Database.py on the finished HU4 GeoPackages.
+The SQLite database is built separately afterwards from the finished HU4
+GeoPackages (their finalized domain_catchments; ditch pieces are routing
+units there, so set include_ditch_parts=False in build_database.py).
 
 Failure handling: a failed stage stops that HU4 (later stages depend on it)
 and the run continues with the next HU4. The traceback is saved in the
@@ -77,6 +80,7 @@ RUN_PREPARE = True
 RUN_REFACTOR = True
 RUN_REROUTE = True
 RUN_ORPHANS = True
+RUN_FINALIZE = True
 RUN_PLOTS = False   # QA maps per HU4 (slow at 300 dpi on large HU4s)
 
 # Skip HU4s whose enabled stages all finished in an earlier run.
@@ -160,6 +164,15 @@ MERGE_EQUIVALENT_PIECES = 3     # receivers within this many catchments
 MIN_PIECE_AREA_HA = 10.0        # then merge pieces smaller than this
 
 # ---------------------------------------------------------------------------
+# Finalize routing
+# ---------------------------------------------------------------------------
+
+PIECES_AS_HRUS = True           # ditch pieces become HRUs (<parent>_01..99)
+ENFORCE_HUC12 = True            # no lateral exits out of a HUC12
+ENFORCE_ON_OWN_FLOWLINE = True  # include retained-flowline catchments
+FINALIZE_TILE_M = 100000.0
+
+# ---------------------------------------------------------------------------
 # Plots
 # ---------------------------------------------------------------------------
 
@@ -177,13 +190,14 @@ MODULE_NAMES = {
     "refactor": ("Refactor_Flowlines", "Repair_Flowline_Topology"),
     "reroute": ("Reroute", "Routing"),
     "orphans": ("Route_Orphans",),
+    "finalize": ("Finalize_Routing",),
     "plots": ("Plotting",),
 }
 
-STAGES = ("prepare", "refactor", "reroute", "orphans", "plots")
+STAGES = ("prepare", "refactor", "reroute", "orphans", "finalize", "plots")
 ENABLED = {"prepare": RUN_PREPARE, "refactor": RUN_REFACTOR,
            "reroute": RUN_REROUTE, "orphans": RUN_ORPHANS,
-           "plots": RUN_PLOTS}
+           "finalize": RUN_FINALIZE, "plots": RUN_PLOTS}
 
 # Headline QA numbers pulled from each stage's report for the summaries.
 HEADLINES = {
@@ -196,6 +210,9 @@ HEADLINES = {
     "orphans": ("final_status_counts", "routed_area_pct",
                 "catchment_graph_is_dag", "ditch_pieces_fine",
                 "ditch_pieces_merged"),
+    "finalize": ("ditch_pieces_as_hrus", "huc12_conflicts",
+                 "huc12_conflicts_unresolved", "final_status_counts",
+                 "catchment_graph_is_dag", "routed_not_reaching_outlet"),
     "plots": (),
 }
 
@@ -302,8 +319,24 @@ def run_orphans(code: str) -> dict[str, Any]:
     return module.OrphanRouter(config).run()
 
 
+def run_finalize(code: str) -> dict[str, Any]:
+    """Stage 5: finalize routing into one catchment tree."""
+    module = load_module("finalize")
+    config = module.FinalizeConfig(
+        data_dir=hu4_dir(code),
+        gpkg_name=GPKG_NAME,
+        flow_direction=raster(FLOW_DIRECTION_NAME),
+        flow_direction_encoding=FLOW_DIRECTION_ENCODING,
+        pieces_as_hrus=PIECES_AS_HRUS,
+        enforce_huc12=ENFORCE_HUC12,
+        enforce_on_own_flowline=ENFORCE_ON_OWN_FLOWLINE,
+        tile_size_m=FINALIZE_TILE_M,
+    )
+    return module.RoutingFinalizer(config).run()
+
+
 def run_plots(code: str) -> dict[str, Any]:
-    """Stage 5: draw the QA maps."""
+    """Stage 6: draw the QA maps."""
     module = load_module("plots")
     config = module.PlotConfig(
         data_dir=hu4_dir(code),
@@ -336,6 +369,7 @@ RUNNERS: dict[str, Callable[[str], dict[str, Any]]] = {
     "refactor": run_refactor,
     "reroute": run_reroute,
     "orphans": run_orphans,
+    "finalize": run_finalize,
     "plots": run_plots,
 }
 
@@ -351,7 +385,7 @@ def check_settings() -> None:
         if len(code) != 4 or not code.isdigit():
             raise ValueError(f"Invalid HU4 code: {code!r}")
 
-    needs_flow = RUN_REFACTOR or RUN_ORPHANS
+    needs_flow = RUN_REFACTOR or RUN_ORPHANS or RUN_FINALIZE
     if needs_flow and not (RASTER_DIR / FLOW_DIRECTION_NAME).exists():
         raise FileNotFoundError(
             f"Flow-direction raster not found: "
@@ -484,7 +518,11 @@ def settings_snapshot() -> dict[str, Any]:
     return {
         "run_prepare": RUN_PREPARE, "run_refactor": RUN_REFACTOR,
         "run_reroute": RUN_REROUTE, "run_orphans": RUN_ORPHANS,
-        "run_plots": RUN_PLOTS,
+        "run_finalize": RUN_FINALIZE, "run_plots": RUN_PLOTS,
+        "pieces_as_hrus": PIECES_AS_HRUS,
+        "enforce_huc12": ENFORCE_HUC12,
+        "enforce_on_own_flowline": ENFORCE_ON_OWN_FLOWLINE,
+        "finalize_tile_m": FINALIZE_TILE_M,
         "source_dir": str(SOURCE_DIR),
         "flow_direction": str(RASTER_DIR / FLOW_DIRECTION_NAME),
         "raw_dem": str(RASTER_DIR / RAW_DEM_NAME),

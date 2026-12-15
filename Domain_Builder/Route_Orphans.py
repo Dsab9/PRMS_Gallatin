@@ -44,8 +44,14 @@ Inputs (from Routing.py):
 
 Outputs (new layers; Routing.py output is left unchanged):
 
-    domain_catchments   model_catchments with orphan fields and final routing
-    domain_hrus         trimmed PRMS table, joinable on catchment_id
+    orphan_catchments   model_catchments with orphan fields and routing
+                        (``output_layer``). Finalize_Routing.py reads it and
+                        writes the final domain_catchments and domain_hrus,
+                        with ditch pieces as routing units.
+    cracked_ditches     ditch pieces consolidated with the final routing
+                        (the refactor step's pieces kept as
+                        cracked_ditches_fine); merges never cross a HUC12
+                        boundary when the pieces carry ``huc12``
     domain_qa/orphans/orphan_qa.json, orphan_assignments.csv,
     orphan_config.toml, and optionally orphan_drains_to.tif
 """
@@ -59,6 +65,8 @@ from typing import Any
 
 # Shared helpers (PROJ setup, pyogrio writer, TOML writer, column helpers).
 from utils import lower_columns, write_layer, write_toml
+from ditch_pieces import despeckle_pieces, merge_pieces
+from terrain_trace import d8_offsets, trace_next_catchments
 
 import geopandas as gpd
 import networkx as nx
@@ -67,24 +75,13 @@ import pandas as pd
 import pyogrio
 import rasterio
 import shapely
-from rasterio import features
 from rasterio.mask import mask as raster_mask
-from rasterio.windows import Window, from_bounds
 from tqdm import tqdm
 
 
 # =============================================================================
 # Constants
 # =============================================================================
-
-ESRI_D8_OFFSETS = {
-    1: (0, 1), 2: (1, 1), 4: (1, 0), 8: (1, -1),
-    16: (0, -1), 32: (-1, -1), 64: (-1, 0), 128: (-1, 1),
-}
-INTERNAL_D8_OFFSETS = {
-    1: (0, 1), 2: (1, 1), 3: (1, 0), 4: (1, -1),
-    5: (0, -1), 6: (-1, -1), 7: (-1, 0), 8: (-1, 1),
-}
 
 SQ_M_PER_ACRE = 4046.8564224
 
@@ -98,223 +95,9 @@ DEFAULT_ORPHAN_STATUSES = (
 )
 DEFAULT_SINK_STATUSES = ("pending_sink", "receiver_not_in_network")
 
-# Raster codes used while tracing.
-UNVISITED = -1
-IN_PROGRESS = -2
-UNREACHED = 0
-
-
 # =============================================================================
 # Configuration
 # =============================================================================
-
-
-def drop_slivers(
-    geometry: Any,
-    min_area_m2: float = 1.0,
-    min_width_m: float = 0.5,
-) -> Any:
-    """Removes hairline polygon fragments.
-
-    Clipping raster-derived pieces leaves hairline fragments (near zero
-    width) along shared edges; they add no area but draw as stray lines.
-    A fragment is dropped if smaller than ``min_area_m2`` or thinner than
-    ``min_width_m`` on average (2 x area / perimeter). The largest fragment
-    is always kept.
-    """
-    import shapely
-    parts = [g for g in getattr(geometry, "geoms", [geometry])
-             if g.geom_type in ("Polygon", "MultiPolygon")]
-    if not parts:
-        return geometry
-    keep = [g for g in parts if g.area >= min_area_m2
-            and 2.0 * g.area / max(g.length, 1e-9) >= min_width_m]
-    if not keep:
-        keep = [max(parts, key=lambda g: g.area)]
-    return shapely.union_all(keep) if len(keep) > 1 else keep[0]
-
-
-def merge_pieces(
-    parts: Any,
-    to_catchment: dict[str, str],
-    max_hops: int = 3,
-    min_area_km2: float = 0.10,
-) -> tuple[Any, dict[str, str]]:
-    """Consolidates terrain-cracked ditch pieces.
-
-    Two passes over touching pieces of the same ditch catchment:
-
-    1. Routing equivalence: merge when the receivers are the same, or one
-       drains into the other within ``max_hops`` catchments (0 = same
-       receiver only). The merged piece keeps the downstream receiver, so
-       it only differs from the fine pieces for a query placed between
-       the two receivers.
-    2. Size: pieces under ``min_area_km2`` join the touching piece they
-       share the most boundary with, keeping its receiver.
-
-    Merged pieces keep the ID of their largest member and list the IDs
-    they absorbed in ``merged_from``.
-
-    Returns:
-        The consolidated pieces and a map from every original piece ID to
-        its surviving ID.
-    """
-    import shapely
-    from collections import defaultdict
-
-    ids = parts["part_id"].astype(str).tolist()
-    area = dict(zip(ids, parts.geometry.area / 1e6))
-    receiver = dict(zip(ids, parts["cracked_to_catchment_id"]))
-
-    # Touching pieces of the same parent, with shared-edge strength.
-    shared: dict[str, dict[str, float]] = defaultdict(dict)
-    for _, group in parts.groupby("parent_catchment_id"):
-        if len(group) < 2:
-            continue
-        geoms = group.geometry.values
-        gids = group["part_id"].astype(str).to_numpy()
-        tree = shapely.STRtree(geoms)
-        left, right = tree.query(geoms, predicate="dwithin", distance=0.5)
-        for a, b in zip(left, right):
-            if a < b:
-                edge = shapely.intersection(
-                    shapely.buffer(geoms[a], 0.5),
-                    shapely.buffer(geoms[b], 0.5)).area
-                shared[gids[a]][gids[b]] = edge
-                shared[gids[b]][gids[a]] = edge
-
-    root = {i: i for i in ids}
-    rec = dict(receiver)
-    size = dict(area)
-
-    def find(x: str) -> str:
-        while root[x] != x:
-            root[x] = root[root[x]]
-            x = root[x]
-        return x
-
-    def drains_into(x: Any, y: Any) -> bool:
-        node = x
-        for _ in range(max_hops):
-            node = to_catchment.get(node)
-            if node is None:
-                return False
-            if node == y:
-                return True
-        return False
-
-    def join(keep: str, drop: str) -> None:
-        root[drop] = keep
-        size[keep] += size[drop]
-
-    # Pass 1: routing equivalence.
-    for a in ids:
-        for b in shared.get(a, {}):
-            ra, rb = find(a), find(b)
-            if ra == rb:
-                continue
-            x, y = rec[ra], rec[rb]
-            if not (isinstance(x, str) and isinstance(y, str)):
-                continue
-            if x == y or drains_into(x, y):
-                join(rb, ra)        # keep the downstream receiver (y)
-            elif drains_into(y, x):
-                join(ra, rb)
-
-    # Pass 2: size.
-    if min_area_km2 > 0:
-        for a in sorted(ids, key=lambda i: area[i]):
-            ra = find(a)
-            if size[ra] >= min_area_km2:
-                continue
-            best, best_edge = None, 0.0
-            for b, edge in shared.get(a, {}).items():
-                rb = find(b)
-                if rb != ra and edge > best_edge:
-                    best, best_edge = rb, edge
-            if best is not None:
-                join(best, ra)
-
-    groups: dict[str, list[str]] = defaultdict(list)
-    for i in ids:
-        groups[find(i)].append(i)
-
-    by_id = parts.set_index(parts["part_id"].astype(str))
-    rows, mapping = [], {}
-    for r, members in groups.items():
-        keep = max(members, key=lambda i: area[i])
-        row = by_id.loc[keep].to_dict()
-        row["part_id"] = keep
-        row["geometry"] = drop_slivers(
-            by_id.loc[members[0], "geometry"] if len(members) == 1 else
-            shapely.union_all(by_id.loc[members, "geometry"].values))
-        row["cracked_to_catchment_id"] = rec[r]
-        row["merged_from"] = ",".join(sorted(m for m in members
-                                             if m != keep))
-        rows.append(row)
-        for m in members:
-            mapping[m] = keep
-
-    import geopandas as gpd
-    out = gpd.GeoDataFrame(rows, geometry="geometry", crs=parts.crs)
-    out["part_area_km2"] = out.geometry.area / 1e6
-    out["n_parts"] = out.groupby("parent_catchment_id")[
-        "part_id"].transform("size")
-    return out.reset_index(drop=True), mapping
-
-
-def despeckle_pieces(pieces: Any, min_island_m2: float = 5000.0) -> Any:
-    """Moves small detached fragments of a piece into a touching sibling.
-
-    Terrain cracking on flat ground leaves single cells (D8 speckle) that
-    trace to a different receiver than their neighbors, so a piece can own
-    scattered islands embedded in its siblings. Each fragment of a piece
-    that is not its largest and is under ``min_island_m2`` joins the sibling
-    piece (same parent ditch) it shares the most boundary with, taking that
-    piece's receiver. Fragments touching no sibling stay where they are.
-    """
-    import shapely
-
-    pieces = pieces.copy()
-    geoms = dict(zip(pieces["part_id"], pieces.geometry))
-    family: dict[str, list[str]] = {}
-    for pid, parent in zip(pieces["part_id"], pieces["parent_catchment_id"]):
-        family.setdefault(parent, []).append(pid)
-
-    for parent, members in family.items():
-        if len(members) < 2:
-            continue
-        moves: dict[str, list[Any]] = {m: [] for m in members}
-        for pid in members:
-            fragments = list(getattr(geoms[pid], "geoms", [geoms[pid]]))
-            if len(fragments) < 2:
-                continue
-            biggest = max(fragments, key=lambda g: g.area)
-            keep = []
-            for fragment in fragments:
-                if fragment is biggest or fragment.area >= min_island_m2:
-                    keep.append(fragment)
-                    continue
-                edge = fragment.buffer(0.5)
-                best, best_shared = None, 0.0
-                for other in members:
-                    if other == pid:
-                        continue
-                    shared = edge.intersection(geoms[other]).area
-                    if shared > best_shared:
-                        best, best_shared = other, shared
-                if best is None:
-                    keep.append(fragment)
-                else:
-                    moves[best].append(fragment)
-            geoms[pid] = shapely.union_all(keep)
-        for target, fragments in moves.items():
-            if fragments:
-                geoms[target] = shapely.union_all([geoms[target], *fragments])
-
-    pieces["geometry"] = [geoms[p] for p in pieces["part_id"]]
-    pieces["part_area_km2"] = pieces.geometry.area / 1e6
-    return pieces
 
 
 class OrphanConfig:
@@ -360,6 +143,8 @@ class OrphanConfig:
             this area (default 2 ha) join the sibling piece they touch most,
             removing D8 speckle and stray blobs on flat ground (0 = off).
         ditch_piece_layer: Ditch piece layer written by the refactor step.
+        output_layer: Layer for the routed catchments (read by
+            Finalize_Routing.py).
     """
 
     def __init__(
@@ -383,6 +168,7 @@ class OrphanConfig:
         min_piece_area_ha: float = 10.0,
         min_island_m2: float = 20000.0,
         ditch_piece_layer: str = "cracked_ditches",
+        output_layer: str = "orphan_catchments",
     ) -> None:
         """Initializes and validates orphan-routing settings."""
         self.data_dir = Path(data_dir)
@@ -435,6 +221,7 @@ class OrphanConfig:
         self.min_piece_area_ha = float(min_piece_area_ha)
         self.min_island_m2 = float(min_island_m2)
         self.ditch_piece_layer = str(ditch_piece_layer)
+        self.output_layer = str(output_layer)
 
     @property
     def gpkg_path(self) -> Path:
@@ -484,6 +271,7 @@ class OrphanConfig:
             "min_piece_area_ha": self.min_piece_area_ha,
             "min_island_m2": self.min_island_m2,
             "ditch_piece_layer": self.ditch_piece_layer,
+            "output_layer": self.output_layer,
         }
 
 
@@ -657,16 +445,9 @@ class OrphanRouter:
         other than its own: a routed catchment, a retained sink, or another
         orphan. Orphans therefore chain to their immediate downstream
         neighbor rather than skipping to the first routed catchment.
-        Cells outside every catchment (gaps) are passed through.
-
-        Memoization: the next catchment is the same for every cell along a
-        path inside one catchment, so each in-catchment cell is resolved
-        once.
-
-        Tiling (``tile_size_m``): orphans are grouped into square tiles by
-        centroid, and each tile reads only its own window (members' bounds
-        plus ``max_trace_m``, the same padding a single window uses), so
-        memory stays bounded for any domain size and results do not change.
+        Cells outside every catchment (gaps) are passed through. The tracing
+        itself (memoized, tiled by ``tile_size_m``) is
+        ``terrain_trace.trace_next_catchments``.
 
         Returns:
             Dict with ``counts`` (orphan index, receiver index, cell count;
@@ -678,17 +459,11 @@ class OrphanRouter:
         cat = self.catchments
         orphans = cat[cat["is_orphan"]]
 
-        offsets = (ESRI_D8_OFFSETS if c.flow_direction_encoding == "esri"
-                   else INTERNAL_D8_OFFSETS)
-
         # One catchment ordering for every tile. Orphans are burned last so
         # their cells are never hidden by a neighbor at shared edges.
         others = cat[~cat["is_orphan"]]
         ordered = pd.concat([others, orphans])
         catchment_ids = ordered.index.to_numpy()
-        is_orphan_index = np.concatenate(
-            [[False], ordered["is_orphan"].to_numpy()]
-        )
 
         # Which catchments can receive an orphan. With
         # ``pass_through_ditches``, ditch and via-ditch catchments are passed
@@ -706,151 +481,12 @@ class OrphanRouter:
                                      "pending_ditch", "pending_via_ditch")))
             receivable[1:] = ~ditch.to_numpy()
 
-        with rasterio.open(c.flow_direction_path) as src:
-            if src.transform.e >= 0 or src.transform.b != 0:
-                raise ValueError("Flow-direction raster must be north-up.")
-            crs = src.crs
-            geoms = ordered.geometry.to_crs(crs)
-            orphan_geoms = geoms.iloc[len(others):]
-
-            # Tiles by orphan centroid.
-            if c.tile_size_m > 0:
-                cx = orphan_geoms.centroid.x // c.tile_size_m
-                cy = orphan_geoms.centroid.y // c.tile_size_m
-                keys = list(zip(cx.astype(int), cy.astype(int)))
-            else:
-                keys = [(0, 0)] * len(orphan_geoms)
-            groups: dict[tuple[int, int], list[int]] = {}
-            for position, key in enumerate(keys):
-                groups.setdefault(key, []).append(len(others) + position)
-            single = len(groups) == 1
-            if not single:
-                tqdm.write(f"Orphan tracing in {len(groups)} tiles of "
-                           f"{c.tile_size_m / 1000:,.0f} km")
-
-            tree = shapely.STRtree(geoms.values)
-            frames = []
-            full: dict[str, Any] = {}
-            for members in tqdm(list(groups.values()), desc="Orphan tiles",
-                                unit="tile", disable=single):
-                tile_frame, rasters = self._trace_tile(
-                    src, geoms, tree, members, offsets, receivable,
-                    is_orphan_index, keep_rasters=single)
-                frames.append(tile_frame)
-                full = rasters
-
-        counts = (pd.concat(frames, ignore_index=True)
-                  .groupby(["orphan", "receiver"], as_index=False)["n"].sum()
-                  if frames else
-                  pd.DataFrame(columns=["orphan", "receiver", "n"]))
-        return {"counts": counts, "catchment_ids": catchment_ids,
-                "crs": crs, **full}
-
-    def _trace_tile(
-        self,
-        src: Any,
-        geoms: Any,
-        tree: Any,
-        members: list[int],
-        offsets: dict[int, tuple[int, int]],
-        receivable: np.ndarray,
-        is_orphan_index: np.ndarray,
-        keep_rasters: bool,
-    ) -> tuple[pd.DataFrame, dict[str, Any]]:
-        """Traces the cells of one tile's orphans; returns cell counts."""
-        c = self.config
-        pad = c.max_trace_m
-        bounds = shapely.total_bounds(geoms.values[members])
-        window = from_bounds(
-            bounds[0] - pad, bounds[1] - pad,
-            bounds[2] + pad, bounds[3] + pad,
-            src.transform,
-        ).round_offsets().round_lengths()
-        window = window.intersection(Window(0, 0, src.width, src.height))
-        direction = src.read(1, window=window)
-        transform = src.window_transform(window)
-
-        rows, cols = direction.shape
-        if keep_rasters:
-            tqdm.write(f"D8 window: {rows:,} x {cols:,} cells")
-
-        drow = np.zeros(direction.shape, np.int8)
-        dcol = np.zeros(direction.shape, np.int8)
-        valid = np.zeros(direction.shape, bool)
-        for code, (dr, dc) in offsets.items():
-            hit = direction == code
-            drow[hit], dcol[hit], valid[hit] = dr, dc, True
-        del direction
-
-        # Only catchments touching the window, burned in global order so
-        # orphans still land last; values are the global index + 1.
-        box = shapely.box(*rasterio.windows.bounds(window, src.transform))
-        nearby = np.sort(tree.query(box))
-        catchment_index = features.rasterize(
-            ((geoms.values[i], int(i) + 1) for i in nearby),
-            out_shape=(rows, cols), transform=transform, fill=0,
-            dtype="int32",
-        )
-
-        # Start only from this tile's orphans (others are traced in their
-        # own tile), but every orphan can still be a receiver.
-        start_mask = np.zeros(len(is_orphan_index), dtype=bool)
-        start_mask[np.asarray(members) + 1] = True
-        starts = start_mask[catchment_index]
-        next_catchment = np.full((rows, cols), UNVISITED, np.int32)
-        start_rows, start_cols = np.nonzero(starts)
-
-        for r0, c0 in tqdm(
-            zip(start_rows, start_cols), total=len(start_rows),
-            desc="Tracing orphan cells", unit="cell", mininterval=2.0,
-            leave=keep_rasters,
-        ):
-            if next_catchment[r0, c0] != UNVISITED:
-                continue
-
-            own = catchment_index[r0, c0]
-            path_r = [int(r0)]
-            path_c = [int(c0)]
-            seen = {(int(r0), int(c0))}
-            r, col = int(r0), int(c0)
-            result = UNREACHED
-
-            while True:
-                if not valid[r, col]:
-                    break
-                r, col = r + int(drow[r, col]), col + int(dcol[r, col])
-                if not (0 <= r < rows and 0 <= col < cols):
-                    break
-                if (r, col) in seen:
-                    break  # D8 loop
-
-                here = catchment_index[r, col]
-                if here != 0 and here != own and receivable[here]:
-                    result = int(here)
-                    break
-                if here == own:
-                    known = next_catchment[r, col]
-                    if known != UNVISITED:
-                        result = int(known)
-                        break
-                    path_r.append(r)
-                    path_c.append(col)
-                seen.add((r, col))
-
-            next_catchment[path_r, path_c] = result
-
-        frame = pd.DataFrame({
-            "orphan": catchment_index[starts],
-            "receiver": np.where(next_catchment[starts] > 0,
-                                 next_catchment[starts], 0),
-        })
-        frame = frame.groupby(["orphan", "receiver"], as_index=False).size()
-        frame = frame.rename(columns={"size": "n"})
-        rasters = ({"next_catchment": next_catchment,
-                    "catchment_index": catchment_index,
-                    "orphan_cells": is_orphan_index[catchment_index],
-                    "transform": transform} if keep_rasters else {})
-        return frame, rasters
+        traced = trace_next_catchments(
+            c.flow_direction_path, d8_offsets(c.flow_direction_encoding),
+            ordered.geometry, np.arange(len(others), len(ordered)),
+            receivable, c.tile_size_m, c.max_trace_m, label="Orphan")
+        traced["catchment_ids"] = catchment_ids
+        return traced
 
     # ------------------------------------------------------------------
     # Assignment
@@ -1251,18 +887,8 @@ class OrphanRouter:
         ) if col in cat.columns]
         rest = [col for col in cat.columns if col not in lead + drop]
         domain_catchments = cat[lead + rest]
-
-        hru_fields = [col for col in (
-            "hru_id", "hru_segment", "catchment_id", "routing_status",
-            "hru_area_m2", "hru_area_acres", "waterbody_frac", "small_hru",
-            "geometry",
-        ) if col in cat.columns]
-        domain_hrus = cat[hru_fields]
-
-        for name, gdf in (("domain_catchments", domain_catchments),
-                          ("domain_hrus", domain_hrus)):
-            write_layer(gpd.GeoDataFrame(gdf, crs=cfg.work_crs),
-                        cfg.gpkg_path, name)
+        write_layer(gpd.GeoDataFrame(domain_catchments, crs=cfg.work_crs),
+                    cfg.gpkg_path, cfg.output_layer)
 
         if self._pieces is not None:
             write_layer(self._pieces["fine"], cfg.gpkg_path,

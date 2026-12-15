@@ -6,11 +6,13 @@ Stages, in order:
     2. refactor  Refactor_Flowlines.py  natural network + catchment routing
     3. reroute   Reroute.py             segments, catchments, HRUs
     4. orphans   Route_Orphans.py       route remaining orphan catchments
-    5. database  Build_Database.py      SQLite catchment database (HUC12
-                                        outlet fields, upstream intervals)
+    5. finalize  Finalize_Routing.py    ditch pieces as HRUs, HUC12
+                                        integrity, one routing tree
     6. plots     Plotting.py            QA maps
 
-Watershed queries (get_watershed.py) read the database from stage 5.
+The SQLite database (MIHMS_routing/build_database.py) is built separately
+from the finalized domain_catchments; set include_ditch_parts=False there,
+since ditch pieces are now routing units in domain_catchments.
 
 Edit the settings section below, set the stage switches, and run:
 
@@ -50,7 +52,8 @@ RUN_PREPARE = False
 RUN_REFACTOR = True
 RUN_REROUTE = True
 RUN_ORPHANS = True
-RUN_PLOTS = False
+RUN_FINALIZE = True
+RUN_PLOTS = True
 
 # Stop at the first failed stage (True), or report it and continue (False).
 STOP_ON_ERROR = True
@@ -134,6 +137,18 @@ MERGE_EQUIVALENT_PIECES = 3     # receivers within this many catchments
 MIN_PIECE_AREA_HA = 10.0        # then merge pieces smaller than this
 
 # ---------------------------------------------------------------------------
+# Finalize routing
+# ---------------------------------------------------------------------------
+
+# Ditch pieces become HRUs (<parent>_01.._99); False keeps ditches whole.
+PIECES_AS_HRUS = True
+# Re-route units that leave their HUC12 anywhere but its WBD ToHUC.
+ENFORCE_HUC12 = True
+# Include retained-flowline catchments (their segments keep the NHD path
+# and are flagged segment_huc12_conflict); False only flags them.
+ENFORCE_ON_OWN_FLOWLINE = True
+
+# ---------------------------------------------------------------------------
 # Plots
 # ---------------------------------------------------------------------------
 
@@ -142,9 +157,9 @@ PLOT_NETWORK = True            # natural/removed flowlines and reconnections
 PLOT_ROUTING_STATUS = True     # model catchments by routing status
 PLOT_CATCHMENT_ROUTING = True  # catchment-to-catchment arrows
 
-PLOT_INTERACTIVE = False   # True opens popups with pan/zoom and click info
+PLOT_INTERACTIVE = True   # True opens popups with pan/zoom and click info
 PLOT_SAVE = True
-PLOT_DPI = 300
+PLOT_DPI = 400
 
 # Module names, in case files are renamed. The first name that imports is
 # used for each stage.
@@ -153,6 +168,7 @@ MODULE_NAMES = {
     "refactor": ("Refactor_Flowlines", "Repair_Flowline_Topology"),
     "reroute": ("Reroute", "Routing"),
     "orphans": ("Route_Orphans",),
+    "finalize": ("Finalize_Routing",),
     "plots": ("Plotting",),
 }
 
@@ -252,8 +268,23 @@ def run_orphans() -> dict[str, Any]:
     return module.OrphanRouter(config).run()
 
 
+def run_finalize() -> dict[str, Any]:
+    """Stage 5: finalize routing into one catchment tree."""
+    module = load_module("finalize")
+    config = module.FinalizeConfig(
+        data_dir=DATA_DIR,
+        gpkg_name=GPKG_NAME,
+        flow_direction=raster(FLOW_DIRECTION_NAME),
+        flow_direction_encoding=FLOW_DIRECTION_ENCODING,
+        pieces_as_hrus=PIECES_AS_HRUS,
+        enforce_huc12=ENFORCE_HUC12,
+        enforce_on_own_flowline=ENFORCE_ON_OWN_FLOWLINE,
+    )
+    return module.RoutingFinalizer(config).run()
+
+
 def run_plots() -> dict[str, Any]:
-    """Stage 5: draw the QA maps."""
+    """Stage 6: draw the QA maps."""
     module = load_module("plots")
     config = module.PlotConfig(
         data_dir=DATA_DIR,
@@ -293,6 +324,9 @@ HEADLINES = {
                 "catchment_graph_is_dag", "segment_order_upstream_first"),
     "orphans": ("final_status_counts", "routed_area_pct",
                 "catchment_graph_is_dag", "routed_not_reaching_outlet"),
+    "finalize": ("ditch_pieces_as_hrus", "huc12_conflicts",
+                 "huc12_conflicts_unresolved", "final_status_counts",
+                 "catchment_graph_is_dag", "routed_not_reaching_outlet"),
     "plots": (),
 }
 
@@ -307,7 +341,7 @@ def check_settings() -> None:
     if (DOMAIN_LAYER is None) == (OUTLET_HUC12 is None):
         raise ValueError("Set exactly one of DOMAIN_LAYER or OUTLET_HUC12.")
 
-    needs_flow = RUN_REFACTOR or RUN_ORPHANS
+    needs_flow = RUN_REFACTOR or RUN_ORPHANS or RUN_FINALIZE
     if needs_flow and not (RASTER_DIR / FLOW_DIRECTION_NAME).exists():
         raise FileNotFoundError(
             f"Flow-direction raster not found: "
@@ -332,6 +366,7 @@ def main() -> None:
         ("refactor", RUN_REFACTOR, run_refactor),
         ("reroute", RUN_REROUTE, run_reroute),
         ("orphans", RUN_ORPHANS, run_orphans),
+        ("finalize", RUN_FINALIZE, run_finalize),
         ("plots", RUN_PLOTS, run_plots),
     ]
 
@@ -388,7 +423,7 @@ def main() -> None:
     print("DOMAIN BUILD COMPLETE")
     for name, state in status.items():
         seconds = f" ({timings[name]} s)" if name in timings else ""
-        print(f"  {name:<9} {state}{seconds}")
+        print(f"  {name:<10} {state}{seconds}")
     print("=" * 78)
 
 
@@ -408,7 +443,10 @@ def write_summary(
     flat["settings"] = {
         "run_prepare": RUN_PREPARE, "run_refactor": RUN_REFACTOR,
         "run_reroute": RUN_REROUTE, "run_orphans": RUN_ORPHANS,
-        "run_plots": RUN_PLOTS,
+        "run_finalize": RUN_FINALIZE, "run_plots": RUN_PLOTS,
+        "pieces_as_hrus": PIECES_AS_HRUS,
+        "enforce_huc12": ENFORCE_HUC12,
+        "enforce_on_own_flowline": ENFORCE_ON_OWN_FLOWLINE,
         "plot_network": PLOT_NETWORK,
         "plot_routing_status": PLOT_ROUTING_STATUS,
         "plot_catchment_routing": PLOT_CATCHMENT_ROUTING,

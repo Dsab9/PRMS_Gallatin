@@ -1,22 +1,30 @@
 {
-  "created_utc": "2026-12-02T17:05:37.951175+00:00",
-  "catchments": 6963,
-  "huc12s": 51,
-  "huc12_clean": 18,
-  "huc12_clean_area_pct": 29.27,
-  "huc12_outlet_catchments": 141,
-  "huc12_with_multiple_outlets": 21,
-  "huc12_links": 140,
-  "catchments_huc12_by_nearest": 0,
-  "forest_roots": 24,
-  "artificial_catchments": 313,
-  "behind_artificial_catchments": 316,
-  "behind_artificial_area_km2": 303.176,
-  "ditch_parts": 519,
-  "ditch_parts_with_cracked_routing": 519,
-  "ditch_part_area_with_cracked_routing_km2": 295.965,
-  "outlines_exclude_cracked_ditches": true,
-  "cracked_ditch_parents": 236,
-  "outline_pieces_folded": 519,
-  "huc12_closure_outlines": 51
+  "created_utc": "2026-12-15T16:12:46.746607+00:00",
+  "domains": [
+    "C:\\Users\\CND367\\Documents\\Python_Scripts\\PRMS\\PRMS_Gallatin\\Domain_Builder\\Logan\\nhdhr.gpkg"
+  ],
+  "rows": 7292,
+  "rows_by_domain": {
+    "Logan": 7292
+  },
+  "ditch_pieces": 565,
+  "huc8_count": 1,
+  "huc12_count": 51,
+  "rows_without_huc12": 0,
+  "terminal_counts": {
+    "sink": 23,
+    "outlet": 2
+  },
+  "stitched_links": 0,
+  "stitch_methods": {},
+  "stitched_huc12_not_wbd": 0,
+  "dangling_to_catchment": 0,
+  "routing_is_forest": true,
+  "max_id_length": 17,
+  "ids_fit_field_width": true,
+  "huc12_lateral_exits": 1,
+  "huc8_links": 0,
+  "huc8_draining_to_several_huc8": [],
+  "output": "C:\\Users\\CND367\\Documents\\Python_Scripts\\PRMS\\PRMS_Gallatin\\MIHMS_routing\\database\\mihms_routing.gdb",
+  "layer": "Catchments"
 }

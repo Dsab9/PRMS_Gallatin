@@ -576,6 +576,7 @@ class NHDPlusHRPreparer:
         self.footprint: Any = None
         self.domain_area_km2 = float("nan")
         self.flowline_selection: dict[str, int] = {}
+        self.null_id_sinks: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -975,7 +976,16 @@ class NHDPlusHRPreparer:
         if "nhdplusid" not in catchments.columns:
             raise KeyError("Catchment layer requires an NHDPlusID field.")
 
+        # Catchments without an NHDPlusID (a USGS data glitch) are split
+        # into their parts before the domain test, so each part is kept or
+        # dropped on its own reference point.
+        catchments = self._null_id_catchments(catchments)
+
         catchments = catchments[self._in_domain(catchments, domain)].copy()
+        self.null_id_sinks = [
+            entry for entry in self.null_id_sinks
+            if entry["catchment_id"] in set(catchments["synthetic_id"])
+        ]
 
         if catchments.empty:
             raise ValueError(
@@ -983,7 +993,11 @@ class NHDPlusHRPreparer:
                 "Check the domain polygon and HU4 sources."
             )
 
-        catchments["source_id"] = to_id_string(catchments["nhdplusid"])
+        synthetic = catchments["synthetic_id"].notna()
+        catchments["source_id"] = catchments["synthetic_id"]
+        if (~synthetic).any():
+            catchments.loc[~synthetic, "source_id"] = to_id_string(
+                catchments.loc[~synthetic, "nhdplusid"])
         catchments["catchment_id"] = catchments["source_id"]
 
         if catchments["catchment_id"].duplicated().any():
@@ -1019,6 +1033,70 @@ class NHDPlusHRPreparer:
                 "geometry",
             ]
         ].reset_index(drop=True)
+
+    def _null_id_catchments(
+        self,
+        catchments: gpd.GeoDataFrame,
+    ) -> gpd.GeoDataFrame:
+        """Splits catchments without an NHDPlusID into sink catchments.
+
+        Each part of such a record (they can be multipolygons whose parts
+        lie far apart) becomes its own sink catchment with a synthetic ID,
+        ``X<hu4>_<n>``, but only if no NHD flowline crosses it: a catchment
+        without flowlines can only be a sink. A part that a flowline crosses
+        stops the run, so it is inspected rather than guessed at. Route_
+        Orphans later keeps each new sink or routes it to a neighbor, as for
+        any NHD sink.
+        """
+        catchments = catchments.copy()
+        catchments["synthetic_id"] = None
+        self.null_id_sinks = []
+        missing = pd.to_numeric(catchments["nhdplusid"],
+                                errors="coerce").isna()
+        if not missing.any():
+            return catchments
+
+        prefix = "X" + "-".join(self.config.hu4_codes or ("local",))
+        parts = catchments[missing].explode(index_parts=False)
+        flow_crs = self._source_crs("flowline")
+        rows = []
+        for n, part in enumerate(parts.itertuples(), start=1):
+            geom = part.geometry
+            bounds = tuple(gpd.GeoSeries([geom], crs=catchments.crs)
+                           .to_crs(flow_crs).total_bounds)
+            nearby = self._read("flowline", bbox=bounds,
+                                columns=["nhdplusid"])
+            crossing = (nearby[shapely.intersects(geom,
+                                                  nearby.geometry.values)]
+                        if not nearby.empty else nearby)
+            centroid = gpd.GeoSeries([geom.centroid], crs=catchments.crs
+                                     ).to_crs("EPSG:4326").iloc[0]
+            where = (f"{geom.area / 1e6:,.3f} km2 at lon {centroid.x:.4f}, "
+                     f"lat {centroid.y:.4f}")
+            if not crossing.empty:
+                raise ValueError(
+                    f"A catchment without an NHDPlusID ({where}) is crossed "
+                    f"by {len(crossing)} flowline(s), for example "
+                    f"{to_id_string(crossing['nhdplusid']).iloc[0]}; it is "
+                    "not a sink. Inspect it (NHDPlusCatchment, NHDPlusID IS "
+                    "NULL) and fix or remove it."
+                )
+            synthetic_id = f"{prefix}_{n:02d}"
+            rows.append({"geometry": geom, "synthetic_id": synthetic_id,
+                         "sourcefc": "NHDPlusSink",
+                         "areasqkm": geom.area / 1e6})
+            self.null_id_sinks.append({
+                "catchment_id": synthetic_id,
+                "area_km2": round(geom.area / 1e6, 4),
+                "lon": round(centroid.x, 5), "lat": round(centroid.y, 5),
+            })
+            tqdm.write(f"Catchment without NHDPlusID: part {n} ({where}) "
+                       f"has no flowlines; kept as sink {synthetic_id}.")
+
+        new = gpd.GeoDataFrame(rows, geometry="geometry", crs=catchments.crs)
+        return gpd.GeoDataFrame(
+            pd.concat([catchments[~missing], new], ignore_index=True),
+            geometry="geometry", crs=catchments.crs)
 
     # ------------------------------------------------------------------
     # Flowlines
@@ -1169,7 +1247,10 @@ class NHDPlusHRPreparer:
             columns=["nhdplusid"],
             read_geometry=False,
         )
-        return set(to_id_string(table["nhdplusid"]))
+        # A catchment without an NHDPlusID owns no flowline (see
+        # _null_id_catchments); skip it here.
+        ids = pd.to_numeric(table["nhdplusid"], errors="coerce").dropna()
+        return set(to_id_string(ids))
 
     def _read_vaa(self, flowlines: gpd.GeoDataFrame) -> pd.DataFrame:
         """Returns VAA rows keyed by source_id for the whole source.
@@ -1497,6 +1578,7 @@ class NHDPlusHRPreparer:
                 (flowlines["has_catchment"] == 0).sum()
             ),
             "flowline_catchments_missing_flowline": orphan_flowline_catchments,
+            "null_id_catchments_as_sinks": self.null_id_sinks,
         }
 
         if "ftype" in flowlines.columns:
