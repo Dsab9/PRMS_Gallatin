@@ -10,9 +10,9 @@ Stages, in order:
                                         integrity, one routing tree
     6. plots     Plotting.py            QA maps
 
-The SQLite database (MIHMS_routing/build_database.py) is built separately
-from the finalized domain_catchments; set include_ditch_parts=False there,
-since ditch pieces are now routing units in domain_catchments.
+The routing database (MIHMS_routing/build_database.py) is built separately
+from the finalized domain_catchments, where ditch pieces are already routing
+units.
 
 Edit the settings section below, set the stage switches, and run:
 
@@ -48,7 +48,7 @@ from utils import write_toml
 # Stage switches
 # ---------------------------------------------------------------------------
 
-RUN_PREPARE = False
+RUN_PREPARE = True
 RUN_REFACTOR = True
 RUN_REROUTE = True
 RUN_ORPHANS = True
@@ -63,14 +63,11 @@ STOP_ON_ERROR = True
 # ---------------------------------------------------------------------------
 
 # Working folder and GeoPackage shared by every stage.
-DATA_DIR = Path(
-    r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-    r"\PRMS_Gallatin\Domain_Builder\Logan"
-)
-GPKG_NAME = "nhdhr.gpkg"
+DATA_DIR = Path(r"C:\Users\CND367\Documents\PRMS\Upper_Gal")
+GPKG_NAME = "upper_gal_domain.gpkg"
 
 # Folder holding (or receiving) the NHDPlus HR HU4 archive(s).
-SOURCE_DIR = Path(r"C:\Users\CND367\Documents\PRMS\shapefiles\NHDPlus_HR")
+SOURCE_DIR = Path(r"C:\Users\CND367\Documents\PRMS\shapefiles\NHDPlus_HR_UG")
 HU4_CODES = ("1002",)
 
 # Rasters. The flow direction should come from a DEM that is not burned
@@ -86,18 +83,21 @@ RAW_DEM_NAME = "Gallatin_10mDEM.tif"
 # ---------------------------------------------------------------------------
 
 # Watershed polygon as (folder, file_name, layer_name).
-DOMAIN_LAYER: tuple[Path, str, str] | None = (
-    Path(
-        r"C:\Users\CND367\Documents\Python_Scripts\PRMS"
-        r"\PRMS_Gallatin\Domain_Builder\HUC8"
-    ),
-    "nhdhr.gpkg",
-    "gallatin_logan",
-)
+DOMAIN_LAYER: tuple[Path, str, str] | None = None
 DOMAIN_QUERY: str | None = None
 
-# Or: every HUC12 upstream of this outlet HUC12 (whole Gallatin: 100200081403).
-OUTLET_HUC12: str | None = None
+# Or: every HUC12 upstream of this outlet HUC12.
+#   Upper Gallatin (USGS 06043500 near Gallatin Gateway): 100200080507
+#   Logan gage:                                           100200081401
+#   Whole Gallatin:                                       100200081403
+OUTLET_HUC12: str | None = "100200080507"
+
+# Outlet flowline (NHDPlusID). 23002900012900 is the Gallatin River reach
+# holding USGS 06043500. Setting it gives the PRMS domain exactly one outlet
+# and stops the refactor stage if that reach is missing. None treats every
+# natural network end above the module's size limit as an outlet. Change or
+# clear this whenever the domain changes.
+OUTLET_SOURCE_ID: str | None = "23002900012900"
 
 POINT_METHOD = "centroid"
 
@@ -232,6 +232,7 @@ def run_refactor() -> dict[str, Any]:
         dem_max_trace_m=DEM_MAX_TRACE_M,
         force_natural_ids=FORCE_NATURAL_IDS,
         force_artificial_ids=FORCE_ARTIFICIAL_IDS,
+        outlet_source_id=OUTLET_SOURCE_ID,
     )
     return module.NaturalNetworkBuilder(config).run()
 
@@ -317,7 +318,7 @@ def run_plots() -> dict[str, Any]:
 HEADLINES = {
     "prepare": ("layer_counts", "catchment_area_difference_pct",
                 "flowline_dn_status_counts"),
-    "refactor": ("is_dag", "natural_network_status_counts",
+    "refactor": ("is_dag", "n_outlets", "natural_network_status_counts",
                  "hru_routing_counts",
                  "natural_area_not_reaching_outlet_km2"),
     "reroute": ("n_segments", "n_hrus", "routed_area_pct",
@@ -452,6 +453,7 @@ def write_summary(
         "plot_catchment_routing": PLOT_CATCHMENT_ROUTING,
         "domain": (str(DOMAIN_LAYER[2]) if DOMAIN_LAYER
                    else f"huc12:{OUTLET_HUC12}"),
+        "outlet_source_id": OUTLET_SOURCE_ID or "",
         "flow_direction": str(RASTER_DIR / FLOW_DIRECTION_NAME),
         "raw_dem": str(RASTER_DIR / RAW_DEM_NAME),
         "remove_artificial": REMOVE_ARTIFICIAL,

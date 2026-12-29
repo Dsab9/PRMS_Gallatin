@@ -1,0 +1,203 @@
+# PRMS parameter settings for the Upper Gallatin.
+#
+# Edit values here, then rerun main.py. Values from the domain, HRU_Stats, and
+# Segment_Stats files are loaded first; anything named here replaces them.
+# Order: files, [by_cov_type], [relation], [constant], [monthly], [curve],
+# then [multiply].
+#
+# "NHM" is the median of the 29 National Hydrologic Model HRUs inside the
+# Upper Gallatin (nhm_upper_gallatin.csv), from Driscoll and others, 2017,
+# https://doi.org/10.5066/F7NS0SCW. "PRMS default" is pywatershed's own
+# default. "Starting choice" is neither, and needs review.
+
+# =============================================================================
+# Vegetation, by cov_type. A type left out keeps its value from the files.
+# =============================================================================
+
+# Conifer and deciduous HRUs keep the NLCD canopy. Grass and shrub are NHM
+# medians for southwest Montana and northwest Wyoming: open ground has almost
+# no canopy to trap longwave radiation over the snowpack.
+[by_cov_type.covden_sum]
+bare = 0.0
+grass = 0.015
+shrub = 0.020
+
+[by_cov_type.covden_win]
+bare = 0.0
+grass = 0.001
+shrub = 0.004
+
+# Inches. Trees: NHM. Other types: NHM medians for the same wider region.
+[by_cov_type.snow_intcp]
+bare = 0.002
+grass = 0.025
+shrub = 0.037
+deciduous = 0.078
+conifer = 0.078
+
+[by_cov_type.srain_intcp]
+bare = 0.001
+grass = 0.023
+shrub = 0.035
+deciduous = 0.047
+conifer = 0.047
+
+[by_cov_type.wrain_intcp]
+bare = 0.001
+grass = 0.023
+shrub = 0.035
+deciduous = 0.047
+conifer = 0.047
+
+# Share of shortwave radiation that reaches the snow through the canopy.
+# Trees are set by [relation.rad_trncf] below.
+[by_cov_type.rad_trncf]
+bare = 0.99
+grass = 0.97
+shrub = 0.97
+
+# =============================================================================
+# Relations: value = scale * exp(rate * x)  or  value = intercept + slope * x
+# =============================================================================
+
+# Fitted to the NHM tree HRUs in the basin (r = -0.99).
+[relation.rad_trncf]
+form = "exponential"
+x = "covden_win"
+scale = 0.711
+rate = -2.511
+min = 0.10
+max = 0.99
+cov_types = ["deciduous", "conifer"]
+
+# Fitted to the NHM HRUs in the basin (r = -0.89); hru_elev in meters. Use
+# together with jh_coef below: NHM set the two as a pair, and the usual PRMS
+# defaults (13 and 0.014) are a different pair.
+[relation.jh_coef_hru]
+form = "linear"
+x = "hru_elev"
+intercept = -14.49
+slope = -0.01423
+min = -60.0
+max = -35.0
+
+# Snow water (inches) above which an HRU is fully snow covered. Fitted to the
+# NHM HRUs in the basin (r = 0.90).
+[relation.snarea_thresh]
+form = "linear"
+x = "hru_elev"
+intercept = -26.91
+slope = 0.01943
+min = 4.0
+max = 30.0
+
+# =============================================================================
+# One value for the whole basin
+# =============================================================================
+
+[constant]
+# Runoff and soil (area-weighted NHM means; calibrate)
+carea_max = 0.157
+smidx_coef = 0.0154
+smidx_exp = 0.342
+imperv_stor_max = 0.05
+snowinfil_max = 2.0
+sat_threshold = 999.0
+pref_flow_den = 0.0
+pref_flow_infil_frac = 0.0
+fastcoef_lin = 0.0101
+fastcoef_sq = 0.8
+slowcoef_lin = 0.005
+slowcoef_sq = 0.1
+soil2gw_max = 0.1
+ssr2gw_rate = 0.305
+ssr2gw_exp = 1.2
+
+# Groundwater (NHM; calibrate gwflow_coef)
+gwflow_coef = 0.0084
+gwsink_coef = 0.0
+gwstor_min = 0.0
+
+# Starting storage (NHM). The spin-up period removes its effect.
+soil_moist_init_frac = 0.274
+soil_rechr_init_frac = 0.319
+ssstor_init_frac = 0.0
+gwstor_init = 3.98
+snowpack_init = 0.0
+
+# Snow (NHM, all equal to the PRMS defaults)
+albset_rna = 0.8
+albset_rnm = 0.6
+albset_sna = 0.05
+albset_snm = 0.2
+den_init = 0.1
+den_max = 0.6
+settle_const = 0.1
+emis_noppt = 0.757
+freeh2o_cap = 0.05
+hru_deplcrv = 1
+melt_look = 90
+melt_force = 140
+potet_sublim = 0.5
+
+# Radiation (NHM)
+radj_sppt = 0.44
+radj_wppt = 0.5
+
+# Transpiration season (starting choice). NHM's own values here are unused
+# placeholders that would leave transpiration on all winter. It starts in
+# transp_beg once the summed daily maximum temperature (degrees F, days above
+# freezing) passes transp_tmax, and stops at the start of transp_end.
+transp_beg = 4
+transp_end = 10
+transp_tmax = 500.0
+
+# Forcing files are in degrees F.
+temp_units = 0
+
+# =============================================================================
+# January to December
+# =============================================================================
+
+[monthly]
+# Potential ET (NHM; see jh_coef_hru above)
+jh_coef = [0.0, 0.0005, 0.0030, 0.0043, 0.0048, 0.0048, 0.0042, 0.0045, 0.0051, 0.0057, 0.0043, 0.0002]
+
+# Rain and snow split, degrees F (NHM)
+tmax_allsnow = [30.80, 31.24, 31.35, 32.25, 32.47, 32.0, 32.0, 32.0, 32.0, 31.55, 31.08, 31.19]
+tmax_allrain_offset = [5.47, 4.98, 5.14, 4.45, 3.92, 5.16, 6.0, 6.0, 5.18, 5.32, 5.19, 4.65]
+adjmix_rain = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+# Solar radiation (NHM)
+dday_slope = [0.496, 0.477, 0.468, 0.485, 0.483, 0.485, 0.507, 0.430, 0.420, 0.425, 0.508, 0.569]
+dday_intcp = [-10.0, -11.0, -13.0, -16.0, -20.0, -25.0, -30.0, -25.0, -20.0, -16.0, -13.0, -11.0]
+radadj_intcp = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+radadj_slope = [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+radmax = [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8]
+ppt_rad_adj = [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+tmax_index = [50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0]
+
+# Snowmelt (NHM)
+cecn_coef = [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+tstorm_mo = [0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]
+
+# Forcing corrections: none
+tmax_cbh_adj = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+tmin_cbh_adj = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+rain_cbh_adj = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+snow_cbh_adj = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+# =============================================================================
+# Snow depletion curve: snow-covered fraction at 0, 0.1, ... 1.0 of
+# snarea_thresh. Median of the basin's NHM curves.
+# =============================================================================
+
+[curve]
+snarea_curve = [0.0, 0.344, 0.528, 0.677, 0.778, 0.873, 0.930, 0.958, 0.994, 1.0, 1.0]
+
+# =============================================================================
+# Multipliers, applied last. For adjusting mapped values without losing their
+# pattern, for example soil_moist_max = 0.8.
+# =============================================================================
+
+[multiply]

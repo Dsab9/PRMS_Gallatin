@@ -19,12 +19,16 @@ Data: the gSSURGO file geodatabase (statewide). Layers used:
     MapunitRaster_10m   10 m raster whose cell values are map unit keys
                         (read through GDAL's OpenFileGDB raster driver,
                         GDAL 3.7+, or from an exported GeoTIFF)
-    Valu1               pre-summarized map unit attributes, in millimeters:
-                        rootznaws (available water storage in the root zone)
-                        and aws025wta / aws050wta / aws0100wta / aws0150wta
-                        (available water storage in the top 25 / 50 / 100 /
-                        150 cm)
+    Valu1               rootznaws, available water storage in the root zone
+                        (millimeters)
+    muaggatt            aws025wta / aws050wta / aws0100wta / aws0150wta,
+                        available water storage in the top 25 / 50 / 100 /
+                        150 cm (centimeters, converted to millimeters on
+                        reading)
     component, chorizon horizon sand and clay percent, for soil_type
+
+For HRUs in more than one state, run ``gssurgo_merge.GssurgoMerger`` first and
+pass its output folder as ``gssurgo_merged_dir`` instead of one geodatabase.
 
 This gSSURGO download has no MUPOLYGON polygon layer, so map units come from
 the raster.
@@ -33,7 +37,7 @@ Method:
 
     1. The map unit raster cells inside each HRU are counted by map unit
        key; the cell count is the weight of each map unit.
-    2. soil_moist_max is the weighted mean of the chosen Valu1 storage
+    2. soil_moist_max is the weighted mean of the chosen storage
        field (default ``rootznaws``), converted from millimeters to inches.
        rootznaws uses the soil's own root-restricting depth, or 150 cm if
        none, so it does not depend on vegetation type.
@@ -113,16 +117,18 @@ class SoilsConfig:
     Args:
         hru_gpkg_path: Datasource containing the HRU polygon layer.
         parquet_path: HRU stats parquet created by ``HruParquetBuilder``.
-        gssurgo_gdb_path: gSSURGO file geodatabase (for example
-            ``gSSURGO_MT.gdb``).
+        gssurgo_gdb_path: One gSSURGO file geodatabase (for example
+            ``gSSURGO_MT.gdb``). Give this or ``gssurgo_merged_dir``.
+        gssurgo_merged_dir: Output folder of ``GssurgoMerger``, for HRUs
+            that cover several states.
         hru_layer: HRU polygon layer name.
         mukey_raster_layer: Map unit raster inside the geodatabase (cell
             values are map unit keys).
         mukey_raster_path: Optional GeoTIFF of the map unit raster. Use it
             if your GDAL cannot read geodatabase rasters (needs 3.7+).
-        soil_moist_max_field: Valu1 field (millimeters) for the total soil
+        soil_moist_max_field: Storage field for the total soil
             water storage. ``rootznaws`` or one of the fixed-depth fields.
-        recharge_field: Valu1 field (millimeters) for the recharge zone.
+        recharge_field: Storage field for the recharge zone.
         texture_depth_cm: Depth over which sand and clay are averaged.
         clay_threshold_pct: Clay percent at or above which soil_type is 3.
         sand_threshold_pct: Sand percent at or above which soil_type is 1.
@@ -139,7 +145,8 @@ class SoilsConfig:
         self,
         hru_gpkg_path: Path,
         parquet_path: Path,
-        gssurgo_gdb_path: Path,
+        gssurgo_gdb_path: Path | None = None,
+        gssurgo_merged_dir: Path | None = None,
         hru_layer: str = "model_hrus_orphan_adopted",
         mukey_raster_layer: str = "MapunitRaster_10m",
         mukey_raster_path: Path | None = None,
@@ -167,9 +174,27 @@ class SoilsConfig:
         if texture_depth_cm <= 0:
             raise ValueError("texture_depth_cm must be positive.")
 
+        if (gssurgo_gdb_path is None) == (gssurgo_merged_dir is None):
+            raise ValueError(
+                "Give exactly one of gssurgo_gdb_path or gssurgo_merged_dir."
+            )
+
+        if gssurgo_merged_dir is not None and mukey_raster_path is not None:
+            raise ValueError(
+                "mukey_raster_path cannot be used with gssurgo_merged_dir, "
+                "which has its own raster."
+            )
+
         self.hru_gpkg_path = Path(hru_gpkg_path)
         self.parquet_path = Path(parquet_path)
-        self.gssurgo_gdb_path = Path(gssurgo_gdb_path)
+        self.gssurgo_gdb_path = (
+            Path(gssurgo_gdb_path) if gssurgo_gdb_path is not None else None
+        )
+        self.gssurgo_merged_dir = (
+            Path(gssurgo_merged_dir)
+            if gssurgo_merged_dir is not None
+            else None
+        )
         self.hru_layer = str(hru_layer)
         self.mukey_raster_layer = str(mukey_raster_layer)
         self.mukey_raster_path = (
@@ -431,7 +456,8 @@ class HruSoilStats:
             The soils table that was appended (before column prefixing).
 
         Raises:
-            FileNotFoundError: If the geodatabase does not exist.
+            FileNotFoundError: If the geodatabase or merged files do not
+                exist.
             RuntimeError: If the map unit raster cannot be opened.
             ValueError: If no HRU has soil data, soil data is missing and
                 ``fill_missing`` is False, or the HRU layer no longer
@@ -439,8 +465,13 @@ class HruSoilStats:
         """
         config = self.config
         gdb = config.gssurgo_gdb_path
+        merged = None
 
-        if not gdb.exists():
+        if config.gssurgo_merged_dir is not None:
+            from gssurgo_merge import MergedGssurgo
+
+            merged = MergedGssurgo(config.gssurgo_merged_dir)
+        elif not gdb.exists():
             raise FileNotFoundError(f"gSSURGO geodatabase missing: {gdb}")
 
         hrus = load_hrus(config.hru_gpkg_path, config.hru_layer)
@@ -452,7 +483,7 @@ class HruSoilStats:
         with open_mukey_raster(
             gdb,
             config.mukey_raster_layer,
-            config.mukey_raster_path,
+            merged.raster_path if merged else config.mukey_raster_path,
         ) as source:
             mukey_counts = self.count_mukeys(hrus, source)
 
@@ -469,34 +500,23 @@ class HruSoilStats:
                 "raster covers your domain and uses the same area."
             )
 
-        valu1 = read_table(
-            gdb,
-            "valu1",
-            ("mukey", config.soil_moist_max_field, config.recharge_field),
-            key_filter=("mukey", mukeys),
-        )
+        if merged:
+            valu1, component, chorizon = merged.read_tables(mukeys)
+            absent = {
+                config.soil_moist_max_field, config.recharge_field
+            } - set(valu1.columns)
 
-        component = read_table(
-            gdb,
-            "component",
-            ("mukey", "cokey", "comppct_r"),
-            key_filter=("mukey", mukeys),
-        )
+            if absent:
+                raise KeyError(
+                    f"Merged storage table is missing {sorted(absent)}. It "
+                    "was made by an older gssurgo_merge.py; run the merge "
+                    "again."
+                )
+        else:
+            valu1, component, chorizon = self._read_gdb_tables(gdb, mukeys)
+
         component["comppct_r"] = pd.to_numeric(
             component["comppct_r"], errors="coerce"
-        )
-
-        chorizon = read_table(
-            gdb,
-            "chorizon",
-            (
-                "cokey",
-                "hzdept_r",
-                "hzdepb_r",
-                "sandtotal_r",
-                "claytotal_r",
-            ),
-            key_filter=("cokey", set(component["cokey"])),
         )
 
         for column in ("hzdept_r", "hzdepb_r", "sandtotal_r", "claytotal_r"):
@@ -516,9 +536,13 @@ class HruSoilStats:
             table=table,
             parameter_columns=PARAMETER_COLUMNS,
             inputs={
-                "gssurgo": gdb.name,
+                "gssurgo": (
+                    merged.source_names() if merged else [gdb.name]
+                ),
                 "mukey_raster": (
-                    config.mukey_raster_path.name
+                    merged.raster_path.name
+                    if merged
+                    else config.mukey_raster_path.name
                     if config.mukey_raster_path is not None
                     else config.mukey_raster_layer
                 ),
@@ -536,6 +560,38 @@ class HruSoilStats:
         self._write_summary(table)
 
         return table
+
+    def _read_gdb_tables(
+        self,
+        gdb: Path,
+        mukeys: set[str],
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Reads storage, component, and chorizon from one geodatabase."""
+        from gssurgo_merge import read_storage
+
+        valu1, _, _ = read_storage([gdb], mukeys)
+
+        component = read_table(
+            gdb,
+            "component",
+            ("mukey", "cokey", "comppct_r"),
+            key_filter=("mukey", mukeys),
+        )
+
+        chorizon = read_table(
+            gdb,
+            "chorizon",
+            (
+                "cokey",
+                "hzdept_r",
+                "hzdepb_r",
+                "sandtotal_r",
+                "claytotal_r",
+            ),
+            key_filter=("cokey", set(component["cokey"])),
+        )
+
+        return valu1, component, chorizon
 
     def count_mukeys(
         self,
@@ -586,7 +642,7 @@ class HruSoilStats:
             hrus: HRU polygons.
             mukey_counts: Per-HRU ``(counts, total_cells)`` from
                 ``count_mukeys``.
-            valu1: Valu1 rows (mukey plus the two storage fields, mm).
+            valu1: One row per map unit (mukey plus storage fields, mm).
             texture: Frame indexed by mukey with sand_pct and clay_pct.
         """
         config = self.config
