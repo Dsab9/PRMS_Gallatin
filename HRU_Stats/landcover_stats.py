@@ -1,53 +1,47 @@
-"""Calculate PRMS land-cover parameters for every HRU from Annual NLCD.
+"""Calculate PRMS land-cover parameters for every HRU from LANDFIRE.
 
 Appends one row per HRU to the HRU stats parquet (through
 ``utils.StatsAppender``), keyed by ``catchment_id``.
 
-Inputs (all in one folder, one year):
-    Annual NLCD Land Cover        (class codes 11-95, nodata 250)
-    Annual NLCD Fractional Impervious Surface (0-100 percent, nodata 250)
-    NLCD / USFS Tree Canopy Cover (0-100 percent; 254 and 255 are not data)
+Inputs
+    LANDFIRE EVC   Existing Vegetation Cover: lifeform and percent cover
+    LANDFIRE EVT   Existing Vegetation Type, with its attribute table
+    NLCD Fractional Impervious Surface (optional; LANDFIRE has no equivalent)
 
 PRMS parameters appended:
 
-    cov_type          dominant vegetation: 0 bare, 1 grasses, 2 shrubs,
-                      3 deciduous trees, 4 coniferous trees
-    covden_sum        summer vegetation cover density (0-1)
-    covden_win        winter vegetation cover density (0-1)
-    snow_intcp        winter snow interception storage capacity (inches)
-    srain_intcp       summer rain interception storage capacity (inches)
-    wrain_intcp       winter rain interception storage capacity (inches)
+    cov_type           dominant vegetation: 0 bare, 1 grasses, 2 shrubs,
+                       3 deciduous trees, 4 coniferous trees
+    covden_sum         summer vegetation cover density (0-1)
+    covden_win         winter vegetation cover density (0-1)
+    snow_intcp         winter snow interception storage capacity (inches)
+    srain_intcp        summer rain interception storage capacity (inches)
+    wrain_intcp        winter rain interception storage capacity (inches)
     hru_percent_imperv impervious fraction of the HRU (0-1)
 
 How the values are made:
 
-    * Each NLCD class maps to a PRMS cover type (``class_to_cov_type``).
-      Open water is excluded. Developed classes count as grass for the
-      pervious part; their imperviousness is handled by hru_percent_imperv.
-    * cov_type is the PRMS type covering the most valid land cells.
-    * For tree types (3, 4), covden_sum is the mean tree canopy cover over
-      the whole HRU, which is the area fraction under canopy. For bare,
-      grass, and shrub types there is no canopy raster, so covden_sum comes
-      from ``vegetation_defaults``.
-    * covden_win is covden_sum times a per-type winter factor (deciduous
-      trees lose leaves).
+    * Each cell gets a PRMS cover type and a percent cover (see
+      ``landfire.py``). Open water is left out.
+    * cov_type is the type covering the most land cells.
+    * covden_sum is the cover of the dominant lifeform averaged over all land
+      cells, so cells without it count as zero. For tree types that is the
+      share of the HRU under tree canopy, conifer and deciduous together.
+    * covden_win is covden_sum times a per-type winter factor.
     * Interception capacities come from ``vegetation_defaults`` by cov_type.
-    * hru_percent_imperv is mean fractional impervious surface over the HRU.
+    * hru_percent_imperv is the mean of the NLCD impervious raster, or, if
+      there is none, a typical value for each LANDFIRE developed class.
 
-IMPORTANT: the numbers in ``DEFAULT_VEGETATION_PARAMETERS`` (non-tree cover
-density, winter factors, interception capacities) are starter placeholders,
-not values taken from a PRMS or National Hydrologic Model table. Replace them
-with the values you intend to use before parameterizing the model. The values
-used, and the class map, are saved in the parquet manifest with this group so
-they are never silent.
+Param_Builder/parameter_settings.toml is applied after this and has the last
+word on anything it names. The interception and winter values below are the
+same National Hydrologic Model (NHM) medians used there.
 
-QA columns (prefixed ``land_cover_`` in the parquet): dominant_nlcd_class,
-tcc_mean_pct, imperv_mean_pct, n_lc_cells, n_land_cells, n_canopy_cells,
-n_imperv_cells, class-group fractions (frac_*), and qa_flag.
+QA columns (prefixed ``land_cover_`` in the parquet): dominant_evt_code and
+_name, tree/shrub/herb cover over the HRU (percent), imperv_mean_pct, cell
+counts, frac_* shares, frac_evt_evc_mismatch, and qa_flag.
 
 Optional output: if ``output_dir`` is set, a
-``hru_land_cover_stats_summary.json`` QA summary is written there. Nothing
-else is written to disk.
+``hru_land_cover_stats_summary.json`` QA summary is written there.
 """
 
 from __future__ import annotations
@@ -64,6 +58,21 @@ from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from landfire import (  # noqa: E402
+    CLASS_COVER,
+    CLASS_IMPERVIOUS,
+    COV_BARE,
+    COV_CONIFER,
+    COV_DECIDUOUS,
+    COV_GRASS,
+    COV_SHRUB,
+    EXCLUDED,
+    INVALID,
+    classify_cells,
+    find_landfire_raster,
+    load_evt_table,
+    tree_types,
+)
 from utils import (  # noqa: E402
     StatsAppender,
     check_hru_keys,
@@ -83,103 +92,42 @@ PARAMETER_COLUMNS = (
     "hru_percent_imperv",
 )
 
-COV_BARE = 0
-COV_GRASS = 1
-COV_SHRUB = 2
-COV_DECIDUOUS = 3
-COV_CONIFER = 4
+TREES = (COV_DECIDUOUS, COV_CONIFER)
 
-NLCD_NODATA = 250
-
-NLCD_CLASSES = {
-    11: "Open Water",
-    12: "Perennial Ice/Snow",
-    21: "Developed, Open Space",
-    22: "Developed, Low Intensity",
-    23: "Developed, Medium Intensity",
-    24: "Developed, High Intensity",
-    31: "Barren Land",
-    41: "Deciduous Forest",
-    42: "Evergreen Forest",
-    43: "Mixed Forest",
-    52: "Shrub/Scrub",
-    71: "Grassland/Herbaceous",
-    81: "Pasture/Hay",
-    82: "Cultivated Crops",
-    90: "Woody Wetlands",
-    95: "Emergent Herbaceous Wetlands",
-}
-
-# NLCD class -> PRMS cov_type. None means excluded from vegetation (water).
-DEFAULT_CLASS_TO_COV_TYPE: dict[int, int | None] = {
-    11: None,
-    12: COV_BARE,
-    21: COV_GRASS,
-    22: COV_GRASS,
-    23: COV_GRASS,
-    24: COV_GRASS,
-    31: COV_BARE,
-    41: COV_DECIDUOUS,
-    42: COV_CONIFER,
-    43: COV_CONIFER,
-    52: COV_SHRUB,
-    71: COV_GRASS,
-    81: COV_GRASS,
-    82: COV_GRASS,
-    90: COV_DECIDUOUS,
-    95: COV_GRASS,
-}
-
-# STARTER PLACEHOLDERS - review and replace. Keyed by PRMS cov_type.
+# Keyed by cov_type. Interception (inches) and the grass and shrub winter
+# factors are NHM medians; see Param_Builder/parameter_settings.toml. The
+# tree winter factors are starting choices.
 DEFAULT_VEGETATION_PARAMETERS: dict[int, dict[str, float]] = {
     COV_BARE: {
-        "covden_sum": 0.0,
         "covden_win_factor": 1.0,
-        "snow_intcp": 0.0,
-        "srain_intcp": 0.0,
-        "wrain_intcp": 0.0,
+        "snow_intcp": 0.002,
+        "srain_intcp": 0.001,
+        "wrain_intcp": 0.001,
     },
     COV_GRASS: {
-        "covden_sum": 0.5,
-        "covden_win_factor": 1.0,
-        "snow_intcp": 0.1,
-        "srain_intcp": 0.1,
-        "wrain_intcp": 0.1,
+        "covden_win_factor": 0.07,
+        "snow_intcp": 0.025,
+        "srain_intcp": 0.023,
+        "wrain_intcp": 0.023,
     },
     COV_SHRUB: {
-        "covden_sum": 0.5,
-        "covden_win_factor": 1.0,
-        "snow_intcp": 0.1,
-        "srain_intcp": 0.1,
-        "wrain_intcp": 0.1,
+        "covden_win_factor": 0.20,
+        "snow_intcp": 0.037,
+        "srain_intcp": 0.035,
+        "wrain_intcp": 0.035,
     },
     COV_DECIDUOUS: {
-        "covden_sum": 0.5,
         "covden_win_factor": 0.5,
-        "snow_intcp": 0.1,
-        "srain_intcp": 0.1,
-        "wrain_intcp": 0.1,
+        "snow_intcp": 0.078,
+        "srain_intcp": 0.047,
+        "wrain_intcp": 0.047,
     },
     COV_CONIFER: {
-        "covden_sum": 0.5,
         "covden_win_factor": 1.0,
-        "snow_intcp": 0.1,
-        "srain_intcp": 0.1,
-        "wrain_intcp": 0.1,
+        "snow_intcp": 0.078,
+        "srain_intcp": 0.047,
+        "wrain_intcp": 0.047,
     },
-}
-
-GROUP_NAMES = {
-    "frac_water": (11,),
-    "frac_ice": (12,),
-    "frac_developed": (21, 22, 23, 24),
-    "frac_barren": (31,),
-    "frac_deciduous": (41,),
-    "frac_evergreen": (42,),
-    "frac_mixed": (43,),
-    "frac_shrub": (52,),
-    "frac_grass_crop": (71, 81, 82),
-    "frac_wetland": (90, 95),
 }
 
 
@@ -189,15 +137,19 @@ class LandCoverConfig:
     Args:
         hru_gpkg_path: Datasource containing the HRU polygon layer.
         parquet_path: HRU stats parquet created by ``HruParquetBuilder``.
-        nlcd_dir: Folder holding the Annual NLCD rasters and tree canopy.
-        year: Year in the raster file names (used to pick the files).
+        landfire_dir: Folder holding the unzipped LANDFIRE EVT and EVC
+            downloads (subfolders are searched).
+        year: LANDFIRE version year, used to pick the files.
         hru_layer: HRU polygon layer name.
-        land_cover_path: Optional explicit Land Cover raster.
-        impervious_path: Optional explicit Fractional Impervious raster.
-        canopy_path: Optional explicit Tree Canopy Cover raster.
-        class_to_cov_type: NLCD class -> PRMS cov_type map (None excludes).
-        vegetation_defaults: Per-cov_type parameter values (placeholders).
-        min_cells_warn: HRUs with fewer valid land-cover cells are flagged.
+        impervious_path: NLCD Fractional Impervious raster, or None to
+            estimate imperviousness from LANDFIRE's developed classes.
+        evt_path: Optional explicit EVT raster.
+        evc_path: Optional explicit EVC raster.
+        evt_table_path: Optional explicit EVT attribute table (CSV).
+        mixed_tree_type: cov_type (3 or 4) for mixed evergreen-deciduous
+            forest that is not riparian, and for trees without a tree EVT.
+        vegetation_defaults: Winter factor and interception per cov_type.
+        min_cells_warn: HRUs with fewer valid cells are flagged.
         water_fraction_warn: Open-water fraction at or above which an HRU is
             flagged as mostly water.
         strict: Raise if any HRU has no valid land-cover cells.
@@ -208,13 +160,14 @@ class LandCoverConfig:
         self,
         hru_gpkg_path: Path,
         parquet_path: Path,
-        nlcd_dir: Path,
+        landfire_dir: Path,
         year: int = 2025,
-        hru_layer: str = "model_hrus_orphan_adopted",
-        land_cover_path: Path | None = None,
+        hru_layer: str = "prms_hrus",
         impervious_path: Path | None = None,
-        canopy_path: Path | None = None,
-        class_to_cov_type: dict[int, int | None] | None = None,
+        evt_path: Path | None = None,
+        evc_path: Path | None = None,
+        evt_table_path: Path | None = None,
+        mixed_tree_type: int = COV_CONIFER,
         vegetation_defaults: dict[int, dict[str, float]] | None = None,
         min_cells_warn: int = 4,
         water_fraction_warn: float = 0.5,
@@ -224,221 +177,33 @@ class LandCoverConfig:
         """Initializes and validates settings."""
         self.hru_gpkg_path = Path(hru_gpkg_path)
         self.parquet_path = Path(parquet_path)
-        self.nlcd_dir = Path(nlcd_dir)
+        self.landfire_dir = Path(landfire_dir)
         self.year = int(year)
         self.hru_layer = str(hru_layer)
-        self.land_cover_path = land_cover_path
-        self.impervious_path = impervious_path
-        self.canopy_path = canopy_path
-        self.class_to_cov_type = dict(
-            class_to_cov_type
-            if class_to_cov_type is not None
-            else DEFAULT_CLASS_TO_COV_TYPE
-        )
+        self.impervious_path = (
+            Path(impervious_path) if impervious_path else None)
+        self.evt_path = Path(evt_path) if evt_path else None
+        self.evc_path = Path(evc_path) if evc_path else None
+        self.evt_table_path = evt_table_path
+        self.mixed_tree_type = int(mixed_tree_type)
         self.vegetation_defaults = {
             int(k): dict(v)
             for k, v in (
-                vegetation_defaults
-                if vegetation_defaults is not None
-                else DEFAULT_VEGETATION_PARAMETERS
+                vegetation_defaults or DEFAULT_VEGETATION_PARAMETERS
             ).items()
         }
         self.min_cells_warn = int(min_cells_warn)
         self.water_fraction_warn = float(water_fraction_warn)
         self.strict = bool(strict)
-        self.output_dir = (
-            Path(output_dir) if output_dir is not None else None
-        )
+        self.output_dir = Path(output_dir) if output_dir else None
 
-        for cov_type in range(5):
-            if cov_type not in self.vegetation_defaults:
-                raise ValueError(
-                    f"vegetation_defaults is missing cov_type {cov_type}."
-                )
+        if self.mixed_tree_type not in TREES:
+            raise ValueError("mixed_tree_type must be 3 or 4.")
 
-        bad = {
-            c: v
-            for c, v in self.class_to_cov_type.items()
-            if v is not None and v not in range(5)
-        }
-
-        if bad:
-            raise ValueError(f"Invalid cov_type in class map: {bad}")
-
-
-def find_raster(
-    folder: Path,
-    year: int,
-    include_any: tuple[str, ...],
-    label: str,
-    exclude_any: tuple[str, ...] = (),
-) -> Path:
-    """Finds exactly one GeoTIFF in ``folder`` by name tokens and year.
-
-    Raises:
-        FileNotFoundError: If the folder is missing or nothing matches.
-        ValueError: If several files match (pass an explicit path).
-    """
-    if not folder.exists():
-        raise FileNotFoundError(f"NLCD folder does not exist: {folder}")
-
-    matches = []
-
-    for path in sorted(folder.iterdir()):
-        name = path.name.lower()
-
-        if path.suffix.lower() not in (".tif", ".tiff"):
-            continue
-
-        if str(year) not in name:
-            continue
-
-        if not any(token in name for token in include_any):
-            continue
-
-        if any(token in name for token in exclude_any):
-            continue
-
-        matches.append(path)
-
-    if not matches:
-        raise FileNotFoundError(
-            f"No {label} raster for {year} found in {folder} "
-            f"(looked for names containing {include_any})."
-        )
-
-    if len(matches) > 1:
-        raise ValueError(
-            f"Several {label} rasters match: "
-            f"{[m.name for m in matches]}. Pass an explicit path."
-        )
-
-    return matches[0]
-
-
-def summarize_land_cover(
-    values: np.ndarray,
-    class_to_cov_type: dict[int, int | None],
-) -> dict[str, Any]:
-    """Summarizes NLCD class values inside one HRU.
-
-    Args:
-        values: Land-cover class values (NaN or unknown codes are ignored).
-        class_to_cov_type: NLCD class -> PRMS cov_type (None = water).
-
-    Returns:
-        Valid-cell count, class-group fractions, dominant NLCD class, and
-        the dominant PRMS cov_type (None if there are no land cells).
-    """
-    valid_classes = np.array(sorted(class_to_cov_type), dtype=np.float64)
-
-    valid = values[np.isin(values, valid_classes)].astype(int)
-    n_valid = int(valid.size)
-
-    output: dict[str, Any] = {
-        "n_lc_cells": n_valid,
-        "dominant_nlcd_class": None,
-        "cov_type": None,
-        "n_land_cells": 0,
-    }
-
-    for name in GROUP_NAMES:
-        output[name] = np.nan
-
-    if n_valid == 0:
-        return output
-
-    for name, classes in GROUP_NAMES.items():
-        output[name] = float(np.isin(valid, classes).sum() / n_valid)
-
-    counts = pd.Series(valid).value_counts()
-    output["dominant_nlcd_class"] = int(counts.index[0])
-
-    type_counts = np.zeros(5, dtype=int)
-
-    for nlcd_class, count in counts.items():
-        cov_type = class_to_cov_type.get(int(nlcd_class))
-
-        if cov_type is not None:
-            type_counts[cov_type] += int(count)
-
-    output["n_land_cells"] = int(type_counts.sum())
-
-    if type_counts.sum() > 0:
-        output["cov_type"] = int(np.argmax(type_counts))
-
-    return output
-
-
-def mean_percent(
-    values: np.ndarray,
-    maximum: float = 100.0,
-) -> tuple[float, int]:
-    """Returns the mean of valid 0..maximum percent values as 0..1.
-
-    Values above ``maximum`` (nodata and non-processing codes such as 250,
-    254, 255) and NaN are excluded.
-
-    Returns:
-        Mean fraction (NaN if no valid cells) and the valid-cell count.
-    """
-    valid = values[np.isfinite(values) & (values >= 0) & (values <= maximum)]
-
-    if valid.size == 0:
-        return float("nan"), 0
-
-    return float(valid.mean() / maximum), int(valid.size)
-
-
-def derive_parameters(
-    cov_type: int | None,
-    canopy_fraction: float,
-    impervious_fraction: float,
-    vegetation_defaults: dict[int, dict[str, float]],
-) -> dict[str, Any]:
-    """Builds the PRMS land-cover parameters for one HRU.
-
-    Returns:
-        Parameters plus a list of notes for the QA flag.
-    """
-    notes: list[str] = []
-
-    if cov_type is None:
-        cov_type = COV_BARE
-        notes.append("no_land_cells")
-
-    defaults = vegetation_defaults[cov_type]
-
-    if cov_type in (COV_DECIDUOUS, COV_CONIFER):
-        if np.isfinite(canopy_fraction):
-            covden_sum = canopy_fraction
-        else:
-            covden_sum = defaults["covden_sum"]
-            notes.append("canopy_missing_default_used")
-    else:
-        covden_sum = defaults["covden_sum"]
-
-    covden_sum = float(np.clip(covden_sum, 0.0, 1.0))
-    covden_win = float(
-        np.clip(covden_sum * defaults["covden_win_factor"], 0.0, 1.0)
-    )
-
-    if np.isfinite(impervious_fraction):
-        imperv = float(np.clip(impervious_fraction, 0.0, 1.0))
-    else:
-        imperv = 0.0
-        notes.append("impervious_missing")
-
-    return {
-        "cov_type": int(cov_type),
-        "covden_sum": covden_sum,
-        "covden_win": covden_win,
-        "snow_intcp": float(defaults["snow_intcp"]),
-        "srain_intcp": float(defaults["srain_intcp"]),
-        "wrain_intcp": float(defaults["wrain_intcp"]),
-        "hru_percent_imperv": imperv,
-        "notes": notes,
-    }
+        missing = set(range(5)) - set(self.vegetation_defaults)
+        if missing:
+            raise ValueError(
+                f"vegetation_defaults is missing cov_type {sorted(missing)}.")
 
 
 class HruLandCoverStats:
@@ -449,40 +214,21 @@ class HruLandCoverStats:
         self.config = config
 
     def resolve_rasters(self) -> dict[str, Path]:
-        """Locates the three input rasters."""
-        folder = self.config.nlcd_dir
-        year = self.config.year
-
+        """Locates the input rasters."""
+        cfg = self.config
         paths = {
-            "land_cover": self.config.land_cover_path
-            or find_raster(
-                folder,
-                year,
-                ("lndcov", "landcover", "land_cover"),
-                "Land Cover",
-                exclude_any=("lndchg", "lndcnf", "confidence", "change"),
-            ),
-            "impervious": self.config.impervious_path
-            or find_raster(
-                folder,
-                year,
-                ("fctimp", "fractional"),
-                "Fractional Impervious",
-            ),
-            "canopy": self.config.canopy_path
-            or find_raster(
-                folder,
-                year,
-                ("tcc", "canopy"),
-                "Tree Canopy Cover",
-            ),
+            "evt": cfg.evt_path
+            or find_landfire_raster(cfg.landfire_dir, cfg.year, "EVT"),
+            "evc": cfg.evc_path
+            or find_landfire_raster(cfg.landfire_dir, cfg.year, "EVC"),
         }
+        if cfg.impervious_path:
+            paths["impervious"] = cfg.impervious_path
 
         for label, path in paths.items():
-            if not Path(path).exists():
+            if not path.exists():
                 raise FileNotFoundError(f"{label} raster missing: {path}")
-
-        return {label: Path(path) for label, path in paths.items()}
+        return paths
 
     def run(self) -> pd.DataFrame:
         """Computes land-cover parameters and appends them to the parquet.
@@ -492,226 +238,273 @@ class HruLandCoverStats:
 
         Raises:
             FileNotFoundError: If a raster cannot be found.
-            ValueError: If an HRU has no valid land cover (strict mode) or
-                the HRU layer no longer matches the parquet.
+            ValueError: If the rasters do not line up or hold unknown codes,
+                an HRU has no valid land cover (strict mode), or the HRU
+                layer no longer matches the parquet.
         """
+        cfg = self.config
         rasters = self.resolve_rasters()
+        evt_table, table_name = load_evt_table(
+            cfg.landfire_dir, cfg.year, cfg.evt_table_path)
 
         for label, path in rasters.items():
             tqdm.write(f"{label}: {path.name}")
+        if "impervious" not in rasters:
+            tqdm.write("impervious: estimated from LANDFIRE developed classes")
 
-        hrus = load_hrus(
-            self.config.hru_gpkg_path,
-            self.config.hru_layer,
-        )
-
+        hrus = load_hrus(cfg.hru_gpkg_path, cfg.hru_layer)
         check_hru_keys(hrus)
 
-        table = self.calculate(hrus, rasters)
+        table = self.calculate(hrus, rasters, evt_table)
 
-        StatsAppender(self.config.parquet_path, GROUP_NAME).append(
+        StatsAppender(cfg.parquet_path, GROUP_NAME).append(
             table=table,
             parameter_columns=PARAMETER_COLUMNS,
             inputs={
-                "year": self.config.year,
+                "source": f"LANDFIRE {cfg.year}",
                 **{label: path.name for label, path in rasters.items()},
-                "class_to_cov_type": json.dumps(
-                    {str(k): v for k, v in self.config.class_to_cov_type.items()}
-                ),
-                "vegetation_defaults_REVIEW_REQUIRED": json.dumps(
-                    {
-                        str(k): v
-                        for k, v in self.config.vegetation_defaults.items()
-                    }
-                ),
+                "evt_table": table_name,
+                "impervious_source": (
+                    "raster" if "impervious" in rasters
+                    else f"class values {CLASS_IMPERVIOUS}"),
+                "mixed_tree_type": str(cfg.mixed_tree_type),
+                "class_cover_pct": json.dumps(CLASS_COVER),
+                "vegetation_defaults": json.dumps(cfg.vegetation_defaults),
             },
             hrus=hrus,
         )
 
-        self._write_summary(table, rasters)
-
+        self._write_summary(table, rasters, hrus)
         return table
 
     def calculate(
         self,
         hrus: Any,
         rasters: dict[str, Path],
+        evt_table: pd.DataFrame,
     ) -> pd.DataFrame:
         """Calculates land-cover parameters for each HRU polygon."""
+        leaf = tree_types(evt_table, self.config.mixed_tree_type)
+        known_evt = evt_table.index.to_numpy()
+        names = evt_table["EVT_NAME"].to_dict()
+        unknown: dict[str, set[int]] = {"EVT": set(), "EVC": set()}
         records: list[dict[str, Any]] = []
 
-        sources = {
-            label: rasterio.open(path) for label, path in rasters.items()
-        }
-
+        sources = {k: rasterio.open(path) for k, path in rasters.items()}
         try:
             for label, source in sources.items():
                 if source.crs is None or not source.crs.is_projected:
                     raise ValueError(
-                        f"{label} raster must be in a projected CRS."
-                    )
+                        f"{label} raster must be in a projected CRS.")
+            self._check_grids(sources["evt"], sources["evc"])
 
             projected = {
-                label: hrus.to_crs(source.crs)
+                label: hrus.to_crs(source.crs).geometry
                 for label, source in sources.items()
             }
+            # One projection for both, so their cells pair up exactly.
+            projected["evt"] = projected["evc"]
 
-            catchment_ids = hrus["catchment_id"].astype(str).tolist()
-
-            for position in tqdm(
-                range(len(hrus)),
-                desc="HRU land cover",
-                unit="HRU",
-            ):
-                values: dict[str, np.ndarray] = {}
-                flags: list[str] = []
-
+            for i in tqdm(range(len(hrus)), desc="HRU land cover", unit="HRU"):
+                values, flags = {}, []
                 for label, source in sources.items():
-                    data, flag = read_hru_values(
-                        source,
-                        projected[label].geometry.iloc[position],
-                    )
-                    values[label] = data
-
+                    values[label], flag = read_hru_values(
+                        source, projected[label].iloc[i])
                     if flag != "ok":
                         flags.append(f"{label}:{flag}")
 
-                land = summarize_land_cover(
-                    values["land_cover"],
-                    self.config.class_to_cov_type,
-                )
+                evt, evc = values["evt"], values["evc"]
+                if evt.size != evc.size:
+                    raise ValueError(
+                        f"hru_id {hrus['hru_id'].iloc[i]} reaches past the "
+                        "edge of the EVT or EVC raster.")
 
-                canopy_fraction, n_canopy = mean_percent(values["canopy"])
-                imperv_fraction, n_imperv = mean_percent(
-                    values["impervious"]
-                )
+                cov, cover, mismatch = classify_cells(
+                    evt, evc, leaf, self.config.mixed_tree_type)
 
-                derived = derive_parameters(
-                    land["cov_type"],
-                    canopy_fraction,
-                    imperv_fraction,
-                    self.config.vegetation_defaults,
-                )
+                odd = (cov == INVALID) & (evc > 0)
+                unknown["EVC"].update(evc[odd].astype(int).tolist())
+                odd = (evt > 0) & ~np.isin(evt, known_evt)
+                unknown["EVT"].update(evt[odd].astype(int).tolist())
 
                 record = {
-                    "hru_id": int(hrus["hru_id"].iloc[position]),
-                    "catchment_id": catchment_ids[position],
-                    **{key: derived[key] for key in PARAMETER_COLUMNS},
-                    "dominant_nlcd_class": land["dominant_nlcd_class"],
-                    "tcc_mean_pct": (
-                        canopy_fraction * 100.0
-                        if np.isfinite(canopy_fraction)
-                        else np.nan
-                    ),
-                    "imperv_mean_pct": (
-                        imperv_fraction * 100.0
-                        if np.isfinite(imperv_fraction)
-                        else np.nan
-                    ),
-                    "n_lc_cells": land["n_lc_cells"],
-                    "n_land_cells": land["n_land_cells"],
-                    "n_canopy_cells": n_canopy,
-                    "n_imperv_cells": n_imperv,
-                    **{name: land[name] for name in GROUP_NAMES},
+                    "hru_id": int(hrus["hru_id"].iloc[i]),
+                    "catchment_id": str(hrus["catchment_id"].iloc[i]),
+                    **self._summarize(
+                        evt, evc, cov, cover, mismatch,
+                        values.get("impervious"), names, flags),
                 }
-
-                record["qa_flag"] = self._flag(
-                    record,
-                    derived["notes"] + flags,
-                )
-
                 records.append(record)
         finally:
             for source in sources.values():
                 source.close()
 
+        for product, codes in unknown.items():
+            if codes:
+                raise ValueError(
+                    f"{product} codes {sorted(codes)[:20]} are not in the "
+                    f"LANDFIRE {self.config.year} tables. Check that the "
+                    "raster and the year match, and that EVT and EVC are "
+                    "not swapped.")
+
         table = pd.DataFrame(records)
-
         missing = table[table["n_lc_cells"] == 0]
-
         if not missing.empty and self.config.strict:
             raise ValueError(
                 f"{len(missing):,} HRU(s) have no valid land-cover cells, "
-                f"e.g. hru_id {missing['hru_id'].head(10).tolist()}. "
-                "They may lie outside the NLCD raster. Set strict=False "
-                "to continue."
-            )
+                f"e.g. hru_id {missing['hru_id'].head(10).tolist()}. They "
+                "may lie outside the LANDFIRE raster. Set strict=False to "
+                "continue.")
 
         return table.sort_values("hru_id").reset_index(drop=True)
 
-    def _flag(
-        self,
-        record: dict[str, Any],
-        notes: list[str],
-    ) -> str:
-        """Combines QA notes into one flag string."""
-        issues = list(notes)
-
-        if record["n_lc_cells"] == 0:
-            issues.append("no_valid_land_cover")
-        elif record["n_lc_cells"] < self.config.min_cells_warn:
-            issues.append("few_cells")
-
-        water = record["frac_water"]
-
-        if np.isfinite(water) and water >= self.config.water_fraction_warn:
-            issues.append("mostly_water")
-
+    @staticmethod
+    def _check_grids(evt: Any, evc: Any) -> None:
+        """Raises unless EVT and EVC cells coincide."""
+        a, b = evt.transform, evc.transform
+        columns, rows = (b.c - a.c) / a.a, (b.f - a.f) / a.e
         if (
-            record["cov_type"] in (COV_DECIDUOUS, COV_CONIFER)
-            and np.isfinite(record["frac_mixed"])
-            and record["frac_mixed"] > 0.25
+            evt.crs != evc.crs
+            or not np.allclose((a.a, a.e), (b.a, b.e))
+            or abs(columns - round(columns)) > 0.01
+            or abs(rows - round(rows)) > 0.01
         ):
-            issues.append("mixed_forest_assigned_by_config")
+            raise ValueError(
+                "EVT and EVC are not on the same grid. Use both as "
+                "downloaded, without reprojecting or resampling.")
 
-        return ";".join(dict.fromkeys(issues)) or "ok"
+    def _summarize(
+        self,
+        evt: np.ndarray,
+        evc: np.ndarray,
+        cov: np.ndarray,
+        cover: np.ndarray,
+        mismatch: np.ndarray,
+        impervious: np.ndarray | None,
+        names: dict[int, str],
+        flags: list[str],
+    ) -> dict[str, Any]:
+        """Turns one HRU's cells into parameters and QA values."""
+        valid = cov != INVALID
+        land = cov >= 0
+        n_valid, n_land = int(valid.sum()), int(land.sum())
+
+        def share(cells: np.ndarray) -> float:
+            return float(cells.sum() / n_valid) if n_valid else np.nan
+
+        def mean_cover(types: tuple[int, ...]) -> float:
+            cells = np.isin(cov, types)
+            return float(cover[cells].sum() / n_land) if n_land else 0.0
+
+        if n_land:
+            cov_type = int(np.bincount(cov[land], minlength=5).argmax())
+        else:
+            cov_type = COV_BARE
+            flags.append("no_land_cells")
+
+        densities = {
+            "tree": mean_cover(TREES),
+            "shrub": mean_cover((COV_SHRUB,)),
+            "herb": mean_cover((COV_GRASS,)),
+        }
+        lifeform = {
+            COV_GRASS: "herb", COV_SHRUB: "shrub",
+            COV_DECIDUOUS: "tree", COV_CONIFER: "tree"}.get(cov_type)
+        covden_sum = densities[lifeform] if lifeform else 0.0
+        defaults = self.config.vegetation_defaults[cov_type]
+
+        if impervious is None:
+            paved = sum(
+                value * (evc == code).sum()
+                for code, value in CLASS_IMPERVIOUS.items())
+            imperv, n_imperv = (paved / n_valid if n_valid else 0.0), n_valid
+        else:
+            # Codes above 100 are nodata.
+            cells = impervious[(impervious >= 0) & (impervious <= 100)]
+            n_imperv = int(cells.size)
+            imperv = float(cells.mean() / 100.0) if n_imperv else 0.0
+            if not n_imperv:
+                flags.append("impervious_missing")
+
+        water = share(cov == EXCLUDED)
+        if n_valid == 0:
+            flags.append("no_valid_land_cover")
+        elif n_valid < self.config.min_cells_warn:
+            flags.append("few_cells")
+        if water >= self.config.water_fraction_warn:
+            flags.append("mostly_water")
+        if share(mismatch) > 0.25:
+            flags.append("evt_evc_mismatch")
+
+        codes, counts = np.unique(evt[valid & (evt > 0)], return_counts=True)
+        dominant = int(codes[counts.argmax()]) if codes.size else None
+
+        return {
+            "cov_type": cov_type,
+            "covden_sum": covden_sum,
+            "covden_win": covden_sum * defaults["covden_win_factor"],
+            "snow_intcp": float(defaults["snow_intcp"]),
+            "srain_intcp": float(defaults["srain_intcp"]),
+            "wrain_intcp": float(defaults["wrain_intcp"]),
+            "hru_percent_imperv": float(imperv),
+            "dominant_evt_code": dominant,
+            "dominant_evt_name": names.get(dominant),
+            "tree_cover_pct": densities["tree"] * 100.0,
+            "shrub_cover_pct": densities["shrub"] * 100.0,
+            "herb_cover_pct": densities["herb"] * 100.0,
+            "imperv_mean_pct": float(imperv) * 100.0,
+            "n_lc_cells": n_valid,
+            "n_land_cells": n_land,
+            "n_imperv_cells": n_imperv,
+            "frac_water": water,
+            "frac_bare": share(cov == COV_BARE),
+            "frac_grass": share(cov == COV_GRASS),
+            "frac_shrub": share(cov == COV_SHRUB),
+            "frac_deciduous": share(cov == COV_DECIDUOUS),
+            "frac_conifer": share(cov == COV_CONIFER),
+            "frac_developed": share((evc >= 13) & (evc <= 25)),
+            "frac_evt_evc_mismatch": share(mismatch),
+            "qa_flag": ";".join(dict.fromkeys(flags)) or "ok",
+        }
 
     def _write_summary(
-        self,
-        table: pd.DataFrame,
-        rasters: dict[str, Path],
+        self, table: pd.DataFrame, rasters: dict[str, Path], hrus: Any
     ) -> None:
         """Prints a QA summary and optionally writes it as JSON."""
+        area = hrus.set_index("hru_id").geometry.area.reindex(table["hru_id"])
+        percent = (
+            area.groupby(table["cov_type"].to_numpy()).sum()
+            / area.sum() * 100.0)
         summary = {
-            "year": self.config.year,
+            "source": f"LANDFIRE {self.config.year}",
             "rasters": {k: v.name for k, v in rasters.items()},
             "n_hrus": int(len(table)),
             "cov_type_counts": {
                 str(k): int(v)
-                for k, v in table["cov_type"].value_counts().items()
-            },
+                for k, v in table["cov_type"].value_counts(
+                    sort=False).sort_index().items()},
+            "cov_type_area_pct": {
+                str(k): round(float(v), 1) for k, v in percent.items()},
+            "mean_covden_sum_by_cov_type": {
+                str(k): round(float(v), 3)
+                for k, v in table.groupby(
+                    "cov_type")["covden_sum"].mean().items()},
+            "hru_percent_imperv_area_mean": float(
+                np.average(table["hru_percent_imperv"], weights=area)),
             "qa_flag_counts": {
                 str(k): int(v)
-                for k, v in table["qa_flag"].value_counts().items()
-            },
-            "hru_percent_imperv_mean": float(
-                table["hru_percent_imperv"].mean()
-            ),
-            "class_to_cov_type": {
-                str(k): v for k, v in self.config.class_to_cov_type.items()
-            },
-            "vegetation_defaults_USED_REVIEW_REQUIRED": {
-                str(k): v for k, v in self.config.vegetation_defaults.items()
-            },
+                for k, v in table["qa_flag"].value_counts().items()},
         }
 
         tqdm.write(
-            f"Land cover: {summary['n_hrus']:,} HRUs. cov_type counts: "
-            f"{summary['cov_type_counts']}. QA flags: "
-            f"{summary['qa_flag_counts']}"
-        )
-        tqdm.write(
-            "Review vegetation_defaults before using these values in PRMS."
-        )
+            f"Land cover: {summary['n_hrus']:,} HRUs. "
+            f"cov_type area (%): {summary['cov_type_area_pct']}. "
+            f"Mean covden_sum: {summary['mean_covden_sum_by_cov_type']}. "
+            f"QA flags: {summary['qa_flag_counts']}")
 
         if self.config.output_dir is None:
             return
-
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
-
         (
             self.config.output_dir / "hru_land_cover_stats_summary.json"
-        ).write_text(
-            json.dumps(summary, indent=2),
-            encoding="utf-8",
-        )
+        ).write_text(json.dumps(summary, indent=2), encoding="utf-8")

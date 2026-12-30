@@ -37,10 +37,19 @@ Method:
 
     1. The map unit raster cells inside each HRU are counted by map unit
        key; the cell count is the weight of each map unit.
-    2. soil_moist_max is the weighted mean of the chosen storage
-       field (default ``rootznaws``), converted from millimeters to inches.
-       rootznaws uses the soil's own root-restricting depth, or 150 cm if
-       none, so it does not depend on vegetation type.
+    2. soil_moist_max is the water the soil holds within reach of roots, in
+       inches. ``storage_method`` sets how deep that is:
+
+       vegetation  (default) Each cover type has a root depth
+                   (``root_depth_in``). A map unit's storage to that depth
+                   is interpolated between its 25, 50, 100, and 150 cm
+                   values and never exceeds ``soil_moist_max_field``
+                   (rootznaws), which stops at root-restricting layers. The
+                   HRU value averages the cover types by their share of the
+                   HRU's land, from the land_cover group.
+       field       ``soil_moist_max_field`` alone. rootznaws reaches the
+                   root-restricting layer, or 150 cm if there is none,
+                   whatever the vegetation.
     3. soil_rechr_max_frac is the storage in the top ``recharge_field``
        depth (default top 25 cm) divided by soil_moist_max, limited to 0-1.
     4. soil_type comes from weighted mean sand and clay percent over the top
@@ -48,18 +57,28 @@ Method:
        ``clay_threshold_pct`` is 3 (clay); sand at or above
        ``sand_threshold_pct`` is 1 (sand); everything else is 2 (loam).
 
+The vegetation method follows MIHMS (available water capacity times a root
+depth set by vegetation) and uses its root depths. It differs in three ways:
+storage comes from the soil profile instead of one average capacity, all
+cover types in the HRU count instead of the dominant one, and MIHMS's limits
+of 3 to 20 inches are not applied.
+
+With the vegetation method, run land_cover before soils, and rerun soils
+whenever land_cover changes.
+
 Not computed here: sat_threshold, ssr2gw_rate, carea_max, and the other
 calibration-driven soil-zone and groundwater parameters.
 
-IMPORTANT: the soil_type thresholds, the 0.01 inch floor on
-soil_moist_max, and the domain-median fill for HRUs with no soil data are my
-starting choices, not values from a PRMS or National Hydrologic Model table.
+IMPORTANT: the root depth for bare ground, the soil_type thresholds, the 0.01
+inch floor on soil_moist_max, and the domain-median fill for HRUs with no soil
+data are starting choices, not values from a PRMS or National Hydrologic Model
+table.
 They are saved in the parquet manifest with this group.
 
 QA columns (prefixed ``soils_`` in the parquet): covered_fraction (share of
 HRU cells that have a map unit), valid_area_fraction (share whose map unit
-has storage data), aws_mm, recharge_mm, sand_pct, clay_pct, n_mukeys,
-qa_flag.
+has storage data), aws_mm, recharge_mm, root_zone_mm (soil_moist_max_field,
+for comparison), root_depth_in, sand_pct, clay_pct, n_mukeys, qa_flag.
 
 Optional output: if ``output_dir`` is set, a ``hru_soils_stats_summary.json``
 QA summary is written there. Nothing else is written to disk.
@@ -81,6 +100,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from utils import (  # noqa: E402
+    ParquetFile,
     StatsAppender,
     check_hru_keys,
     list_layers,
@@ -97,6 +117,7 @@ PARAMETER_COLUMNS = (
 )
 
 MM_PER_INCH = 25.4
+CM_PER_INCH = 2.54
 
 SOIL_SAND = 1
 SOIL_LOAM = 2
@@ -109,6 +130,32 @@ STORAGE_FIELDS = (
     "aws0100wta",
     "aws0150wta",
 )
+
+
+STORAGE_METHODS = ("vegetation", "field")
+
+# Depth (cm) of each fixed-depth storage field.
+STORAGE_DEPTHS_CM = {
+    "aws025wta": 25.0,
+    "aws050wta": 50.0,
+    "aws0100wta": 100.0,
+    "aws0150wta": 150.0,
+}
+
+# Root depth (inches) by PRMS cov_type. Vegetated types are from the MIHMS
+# LANDFIRE remap rtdepth2022.rmp. MIHMS gives bare ground 0; 10 inches (the
+# 25 cm recharge zone) is a starting choice, so bare HRUs can still wet up
+# and dry out by evaporation.
+DEFAULT_ROOT_DEPTH_IN = {0: 0.0, 1: 18.0, 2: 18.0, 3: 28.0, 4: 36.0}
+
+# Land-cover share column for each cov_type.
+COVER_SHARE_COLUMNS = {
+    0: "land_cover_frac_bare",
+    1: "land_cover_frac_grass",
+    2: "land_cover_frac_shrub",
+    3: "land_cover_frac_deciduous",
+    4: "land_cover_frac_conifer",
+}
 
 
 class SoilsConfig:
@@ -126,8 +173,12 @@ class SoilsConfig:
             values are map unit keys).
         mukey_raster_path: Optional GeoTIFF of the map unit raster. Use it
             if your GDAL cannot read geodatabase rasters (needs 3.7+).
-        soil_moist_max_field: Storage field for the total soil
-            water storage. ``rootznaws`` or one of the fixed-depth fields.
+        storage_method: ``vegetation`` or ``field`` (see the module notes).
+        root_depth_in: Root depth in inches for each cov_type (0-4), used by
+            the vegetation method.
+        soil_moist_max_field: Storage field for the total soil water
+            storage (``field`` method), or its upper limit (``vegetation``).
+            ``rootznaws`` or one of the fixed-depth fields.
         recharge_field: Storage field for the recharge zone.
         texture_depth_cm: Depth over which sand and clay are averaged.
         clay_threshold_pct: Clay percent at or above which soil_type is 3.
@@ -150,6 +201,8 @@ class SoilsConfig:
         hru_layer: str = "model_hrus_orphan_adopted",
         mukey_raster_layer: str = "MapunitRaster_10m",
         mukey_raster_path: Path | None = None,
+        storage_method: str = "vegetation",
+        root_depth_in: dict[int, float] | None = None,
         soil_moist_max_field: str = "rootznaws",
         recharge_field: str = "aws025wta",
         texture_depth_cm: float = 50.0,
@@ -170,6 +223,26 @@ class SoilsConfig:
                     f"{name} must be one of {STORAGE_FIELDS}, got "
                     f"'{value}'."
                 )
+
+        if storage_method not in STORAGE_METHODS:
+            raise ValueError(
+                f"storage_method must be one of {STORAGE_METHODS}, got "
+                f"'{storage_method}'."
+            )
+
+        depths = {
+            int(k): float(v)
+            for k, v in (root_depth_in or DEFAULT_ROOT_DEPTH_IN).items()
+        }
+        deepest = max(STORAGE_DEPTHS_CM.values()) / CM_PER_INCH
+
+        if set(depths) != set(COVER_SHARE_COLUMNS) or not all(
+            0.0 < depth <= deepest for depth in depths.values()
+        ):
+            raise ValueError(
+                "root_depth_in needs a depth for every cov_type 0-4, above 0 "
+                f"and at most {deepest:.0f} inches."
+            )
 
         if texture_depth_cm <= 0:
             raise ValueError("texture_depth_cm must be positive.")
@@ -200,6 +273,8 @@ class SoilsConfig:
         self.mukey_raster_path = (
             Path(mukey_raster_path) if mukey_raster_path is not None else None
         )
+        self.storage_method = storage_method
+        self.root_depth_in = depths
         self.soil_moist_max_field = soil_moist_max_field
         self.recharge_field = recharge_field
         self.texture_depth_cm = float(texture_depth_cm)
@@ -411,6 +486,32 @@ def classify_soil_type(
     return float(SOIL_LOAM)
 
 
+def storage_to_depth(storage: pd.DataFrame, depth_cm: float) -> pd.Series:
+    """Interpolates each map unit's water storage from the surface to a depth.
+
+    Args:
+        storage: The ``STORAGE_DEPTHS_CM`` fields (mm), one row per map unit.
+        depth_cm: Depth, at most 150 cm.
+
+    Returns:
+        Storage in mm; NaN where a value needed for the interpolation is
+        missing.
+    """
+    top_cm = 0.0
+    top = pd.Series(0.0, index=storage.index)
+
+    for field, bottom_cm in STORAGE_DEPTHS_CM.items():
+        bottom = storage[field]
+
+        if depth_cm <= bottom_cm:
+            share = (depth_cm - top_cm) / (bottom_cm - top_cm)
+            return top + (bottom - top) * share
+
+        top_cm, top = bottom_cm, bottom
+
+    raise ValueError(f"No storage data below {top_cm:g} cm.")
+
+
 def weighted_mean(
     values: pd.Series,
     weights: pd.Series,
@@ -478,6 +579,12 @@ class HruSoilStats:
 
         check_hru_keys(hrus)
 
+        shares = (
+            self._cover_shares(hrus)
+            if config.storage_method == "vegetation"
+            else None
+        )
+
         tqdm.write("Counting gSSURGO map units in each HRU.")
 
         with open_mukey_raster(
@@ -503,7 +610,9 @@ class HruSoilStats:
         if merged:
             valu1, component, chorizon = merged.read_tables(mukeys)
             absent = {
-                config.soil_moist_max_field, config.recharge_field
+                config.soil_moist_max_field,
+                config.recharge_field,
+                *STORAGE_DEPTHS_CM,
             } - set(valu1.columns)
 
             if absent:
@@ -530,7 +639,7 @@ class HruSoilStats:
             config.texture_depth_cm,
         )
 
-        table = self.calculate(hrus, mukey_counts, valu1, texture)
+        table = self.calculate(hrus, mukey_counts, valu1, texture, shares)
 
         StatsAppender(config.parquet_path, GROUP_NAME).append(
             table=table,
@@ -546,6 +655,12 @@ class HruSoilStats:
                     if config.mukey_raster_path is not None
                     else config.mukey_raster_layer
                 ),
+                "storage_method": config.storage_method,
+                "root_depth_in": (
+                    json.dumps(config.root_depth_in)
+                    if shares is not None
+                    else "not used"
+                ),
                 "soil_moist_max_field": config.soil_moist_max_field,
                 "recharge_field": config.recharge_field,
                 "texture_depth_cm": config.texture_depth_cm,
@@ -560,6 +675,37 @@ class HruSoilStats:
         self._write_summary(table)
 
         return table
+
+    def _cover_shares(self, hrus: gpd.GeoDataFrame) -> pd.DataFrame:
+        """Reads each HRU's cover-type shares of its land, in HRU order.
+
+        HRUs with no land cells count as bare.
+
+        Raises:
+            KeyError: If the land_cover group is missing or is an older one.
+        """
+        frame = ParquetFile(self.config.parquet_path).read()
+        absent = set(COVER_SHARE_COLUMNS.values()) - set(frame.columns)
+
+        if absent:
+            raise KeyError(
+                f"The stats parquet has no {sorted(absent)}. Run land_cover "
+                "(LANDFIRE) before soils, or set storage_method='field'."
+            )
+
+        shares = frame.set_index(frame["catchment_id"].astype(str))[
+            list(COVER_SHARE_COLUMNS.values())
+        ].reindex(hrus["catchment_id"].astype(str))
+        shares.columns = list(COVER_SHARE_COLUMNS)
+
+        land = shares.sum(axis=1)
+        shares = shares.div(land.where(land > 0), axis=0)
+        shares.loc[land.to_numpy() <= 0] = [1.0, 0.0, 0.0, 0.0, 0.0]
+
+        if shares.isna().any().any():
+            raise ValueError("Some HRUs have no land_cover shares.")
+
+        return shares.reset_index(drop=True)
 
     def _read_gdb_tables(
         self,
@@ -635,6 +781,7 @@ class HruSoilStats:
         mukey_counts: list[tuple[pd.Series, int]],
         valu1: pd.DataFrame,
         texture: pd.DataFrame,
+        shares: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
         """Calculates soil parameters for each HRU.
 
@@ -644,6 +791,8 @@ class HruSoilStats:
                 ``count_mukeys``.
             valu1: One row per map unit (mukey plus storage fields, mm).
             texture: Frame indexed by mukey with sand_pct and clay_pct.
+            shares: Cover-type shares (columns 0-4) in HRU order, for the
+                vegetation method; None uses ``soil_moist_max_field``.
         """
         config = self.config
 
@@ -655,7 +804,7 @@ class HruSoilStats:
 
         values = valu1.drop_duplicates("mukey").set_index("mukey")
 
-        lookup["aws_mm"] = pd.to_numeric(
+        lookup["root_zone_mm"] = pd.to_numeric(
             values[config.soil_moist_max_field], errors="coerce"
         ).reindex(lookup.index)
         lookup["recharge_mm"] = pd.to_numeric(
@@ -664,7 +813,20 @@ class HruSoilStats:
         lookup["sand_pct"] = texture["sand_pct"].reindex(lookup.index)
         lookup["clay_pct"] = texture["clay_pct"].reindex(lookup.index)
 
-        observed = lookup["aws_mm"].dropna()
+        if shares is not None:
+            fixed = values[list(STORAGE_DEPTHS_CM)].apply(
+                pd.to_numeric, errors="coerce"
+            ).reindex(lookup.index)
+
+            for cov_type, depth_in in config.root_depth_in.items():
+                storage = storage_to_depth(fixed, depth_in * CM_PER_INCH)
+                # Where there is no limit, the interpolated value stands.
+                lookup[f"storage_{cov_type}"] = storage.where(
+                    ~(storage > lookup["root_zone_mm"]),
+                    lookup["root_zone_mm"],
+                )
+
+        observed = lookup["root_zone_mm"].dropna()
 
         if len(observed) and float(observed.quantile(0.99)) < 30.0:
             tqdm.write(
@@ -675,10 +837,8 @@ class HruSoilStats:
 
         records: list[dict[str, Any]] = []
 
-        for hru_id, catchment_id, (counts, total_cells) in zip(
-            hrus["hru_id"],
-            hrus["catchment_id"],
-            mukey_counts,
+        for position, (hru_id, catchment_id, (counts, total_cells)) in (
+            enumerate(zip(hrus["hru_id"], hrus["catchment_id"], mukey_counts))
         ):
             weights = counts.astype(float)
 
@@ -689,18 +849,40 @@ class HruSoilStats:
                 "valid_area_fraction": 0.0,
                 "aws_mm": np.nan,
                 "recharge_mm": np.nan,
+                "root_zone_mm": np.nan,
+                "root_depth_in": np.nan,
                 "sand_pct": np.nan,
                 "clay_pct": np.nan,
                 "n_mukeys": int(len(weights)),
             }
+
+            if shares is not None:
+                share = shares.iloc[position]
+                record["root_depth_in"] = float(
+                    sum(share[k] * d for k, d in config.root_depth_in.items())
+                )
 
             if len(weights) and total_cells > 0:
                 record["covered_fraction"] = float(
                     min(weights.sum() / total_cells, 1.0)
                 )
 
-                aws, aws_weight = weighted_mean(lookup["aws_mm"], weights)
-                record["aws_mm"] = aws
+                root_zone, aws_weight = weighted_mean(
+                    lookup["root_zone_mm"], weights
+                )
+                record["root_zone_mm"] = root_zone
+
+                if shares is None:
+                    record["aws_mm"] = root_zone
+                else:
+                    record["aws_mm"] = 0.0
+                    for cov_type in config.root_depth_in:
+                        if share[cov_type] > 0:
+                            storage, aws_weight = weighted_mean(
+                                lookup[f"storage_{cov_type}"], weights
+                            )
+                            record["aws_mm"] += share[cov_type] * storage
+
                 record["valid_area_fraction"] = float(
                     min(aws_weight / total_cells, 1.0)
                 )
@@ -809,6 +991,8 @@ class HruSoilStats:
             "valid_area_fraction",
             "aws_mm",
             "recharge_mm",
+            "root_zone_mm",
+            "root_depth_in",
             "sand_pct",
             "clay_pct",
             "n_mukeys",
@@ -835,6 +1019,8 @@ class HruSoilStats:
                 for k, v in table["qa_flag"].value_counts().items()
             },
             "settings_REVIEW_REQUIRED": {
+                "storage_method": self.config.storage_method,
+                "root_depth_in": self.config.root_depth_in,
                 "soil_moist_max_field": self.config.soil_moist_max_field,
                 "recharge_field": self.config.recharge_field,
                 "texture_depth_cm": self.config.texture_depth_cm,
@@ -847,7 +1033,10 @@ class HruSoilStats:
         tqdm.write(
             f"Soils: {summary['n_hrus']:,} HRUs. soil_type counts: "
             f"{summary['soil_type_counts']}. soil_moist_max (in) "
-            f"median {summary['soil_moist_max_in_median']:.2f}. QA flags: "
+            f"median {summary['soil_moist_max_in_median']:.2f} "
+            f"({self.config.storage_method} method; "
+            f"{self.config.soil_moist_max_field} alone gives "
+            f"{table['root_zone_mm'].median() / MM_PER_INCH:.2f}). QA flags: "
             f"{summary['qa_flag_counts']}"
         )
 

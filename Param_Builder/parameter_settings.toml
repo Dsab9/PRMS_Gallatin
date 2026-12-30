@@ -14,9 +14,12 @@
 # Vegetation, by cov_type. A type left out keeps its value from the files.
 # =============================================================================
 
-# Conifer and deciduous HRUs keep the NLCD canopy. Grass and shrub are NHM
-# medians for southwest Montana and northwest Wyoming: open ground has almost
-# no canopy to trap longwave radiation over the snowpack.
+# Conifer and deciduous HRUs keep the LANDFIRE tree cover. Grass and shrub are
+# NHM medians for southwest Montana and northwest Wyoming: open ground has
+# almost no canopy to trap longwave radiation over the snowpack. pywatershed
+# uses covden_sum for snow too once transpiration starts in spring. To use the
+# LANDFIRE herb and shrub cover instead, delete grass and shrub from
+# covden_sum below.
 [by_cov_type.covden_sum]
 bare = 0.0
 grass = 0.015

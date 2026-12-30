@@ -6,7 +6,8 @@ Steps (switch any of them off in RUN):
     2. terrain         hru_elev, hru_slope, hru_aspect
     3. land_cover      cov_type, covden_*, interception, imperviousness
     4. merge_soils     merge the state gSSURGO databases, clipped to the HRUs
-    5. soils           soil_moist_max, soil_rechr_max_frac, soil_type
+    5. soils           soil_moist_max, soil_rechr_max_frac, soil_type; uses
+                       the land_cover results, so rerun it after land_cover
     6. join_layer      join the parquet back onto the HRU polygons
 
 Run ``build_domain_tables.py`` first: it writes the ``prms_hrus`` layer read
@@ -26,9 +27,18 @@ from pathlib import Path
 from build_domain_tables import DOMAIN_DIR, OUTPUT_DIR as TABLES_DIR
 from utils import HruLayerJoiner, HruParquetBuilder
 
-# Source rasters and soils (DEM, NLCD, gSSURGO).
+# Source rasters and soils (DEM, LANDFIRE, gSSURGO).
 DOMAIN = Path(r"C:\Users\CND367\Documents\PRMS\Upper_Gal\HRU_Stats")
 Rasters = Path(r"C:\Users\CND367\Documents\PRMS\rasters")
+
+# Unzip the LANDFIRE EVT and EVC downloads in this folder; subfolders are fine.
+LANDFIRE_DIR = DOMAIN / "LANDFIRE"
+LANDFIRE_YEAR = 2025
+
+# LANDFIRE has no impervious layer, so that still comes from NLCD. None
+# estimates it from LANDFIRE's developed classes instead.
+IMPERVIOUS_DIR: Path | None = DOMAIN / "NLCD"
+IMPERVIOUS_YEAR = 2025
 
 # State gSSURGO databases, in priority order: where two have data for the
 # same cell, the first one is used. Add or remove states here.
@@ -37,6 +47,13 @@ GSSURGO_GDBS = (
     DOMAIN / "gSSURGO" / "gSSURGO_WY.gdb",
 )
 GSSURGO_MERGED_DIR = DOMAIN / "gSSURGO" / "merged"
+
+# How deep soil_moist_max reaches: "vegetation" uses a root depth for each
+# cover type, "field" uses gSSURGO rootznaws whatever the vegetation.
+SOIL_STORAGE_METHOD = "vegetation"
+
+# Root depth in inches: 0 bare, 1 grass, 2 shrub, 3 deciduous, 4 conifer.
+ROOT_DEPTH_IN = {0: 10.0, 1: 18.0, 2: 18.0, 3: 28.0, 4: 36.0}
 
 HRU_GPKG = TABLES_DIR / "prms_domain.gpkg"
 HRU_LAYER = "prms_hrus"
@@ -77,13 +94,28 @@ def run_land_cover() -> None:
     """Appends land-cover statistics to the parquet."""
     from landcover_stats import HruLandCoverStats, LandCoverConfig
 
+    impervious_path = None
+    if IMPERVIOUS_DIR is not None:
+        found = [
+            p for p in IMPERVIOUS_DIR.iterdir()
+            if p.suffix.lower() in (".tif", ".tiff")
+            and str(IMPERVIOUS_YEAR) in p.name
+            and ("fctimp" in p.name.lower()
+                 or "fractional" in p.name.lower())]
+        if len(found) != 1:
+            raise FileNotFoundError(
+                f"Expected one {IMPERVIOUS_YEAR} Fractional Impervious raster "
+                f"in {IMPERVIOUS_DIR}, found {[p.name for p in found]}.")
+        impervious_path = found[0]
+
     HruLandCoverStats(
         LandCoverConfig(
             hru_gpkg_path=HRU_GPKG,
             hru_layer=HRU_LAYER,
             parquet_path=PARQUET_PATH,
-            nlcd_dir=DOMAIN / "NLCD",
-            year=2025,
+            landfire_dir=LANDFIRE_DIR,
+            year=LANDFIRE_YEAR,
+            impervious_path=impervious_path,
         )
     ).run()
 
@@ -112,6 +144,8 @@ def run_soils() -> None:
             hru_layer=HRU_LAYER,
             parquet_path=PARQUET_PATH,
             gssurgo_merged_dir=GSSURGO_MERGED_DIR,
+            storage_method=SOIL_STORAGE_METHOD,
+            root_depth_in=ROOT_DEPTH_IN,
         )
     ).run()
 
